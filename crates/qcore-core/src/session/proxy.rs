@@ -1649,13 +1649,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
     }
 }
 
+/// Copy buffer per relay direction. tokio's `copy`/`copy_bidirectional`
+/// default to 8 KiB per turn; at tunnel latencies that is a per-byte
+/// syscall-and-frame tax, so each direction reads in 64 KiB turns.
+const RELAY_COPY_BUF: usize = 64 * 1024;
+
 /// Relay an established association until either side closes, the relay
 /// goes idle past `idle`, or `total` elapses (hard backstop).
 ///
-/// The copy runs in its own task behind [`CountingStream`] wrappers; this
-/// task is the watchdog: it samples the bytes-moved counter every `poll`
-/// and drops the relay (abort the copy → both sockets close → the peer sees
-/// EOF) when no byte moved for `idle`, or unconditionally at `total`.
+/// Each direction is its OWN task. They used to share one task
+/// (`copy_bidirectional`), whose single poll loop favours whichever
+/// direction it polls first: while the client kept sending, the return
+/// direction was never polled, the tunnel's receive lane filled, and the
+/// sender raced past the reorder window — every streaming transfer stalled
+/// within ~64 KiB. Separate tasks have separate scheduler budgets, so a
+/// busy writer can no longer starve its reader.
+///
+/// Half-close is preserved: when one direction reaches EOF its writer is
+/// shut down (the far end sees EOF) while the other direction keeps
+/// flowing. This task is the watchdog: it samples the bytes-moved counter
+/// every `poll` and drops the relay (abort → both sockets close → the peer
+/// sees EOF) when no byte moved for `idle`, or unconditionally at `total`.
 /// Non-racy by construction: the counter is atomic and monotonic; the
 /// watchdog only asks "did it change since the last sample".
 async fn relay_with_idle_bounds(
@@ -1667,31 +1681,36 @@ async fn relay_with_idle_bounds(
 ) -> std::io::Result<()> {
     let moved = Arc::new(AtomicU64::new(0));
     let counters = current_relay_counters();
-    let mut copy = {
-        let moved = moved.clone();
-        tokio::spawn(async move {
-            let mut client = CountingStream::new(client, moved.clone(), counters);
-            let mut upstream =
-                CountingStream::new(upstream, moved, Arc::new(RelayCounters::default()));
-            tokio::io::copy_bidirectional(&mut client, &mut upstream).await
-        })
-    };
+    let sink = Arc::new(RelayCounters::default());
+    let (client_r, client_w) = tokio::io::split(client);
+    let (upstream_r, upstream_w) = tokio::io::split(upstream);
+    // Client → exit counts tx; exit → client counts rx; each byte exactly
+    // once (the upstream halves count into a detached sink).
+    let mut to_exit = tokio::spawn(copy_half(
+        CountingStream::new(client_r, moved.clone(), counters.clone()),
+        CountingStream::new(upstream_w, moved.clone(), sink.clone()),
+    ));
+    let mut to_client = tokio::spawn(copy_half(
+        CountingStream::new(upstream_r, moved.clone(), sink),
+        CountingStream::new(client_w, moved.clone(), counters),
+    ));
     let started = tokio::time::Instant::now();
     let mut last_seen = 0u64;
     let mut last_progress = started;
     loop {
         tokio::select! {
-            copy_result = &mut copy => {
-                match copy_result {
-                    Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(e)) => return Err(e),
-                    Err(join) => {
-                        return Err(std::io::Error::other(format!(
-                            "relay copy task failed: {join}"
-                        )));
-                    }
+            copy_result = async {
+                // Both directions must finish; report the first failure,
+                // preferring the client-facing one. Awaited by reference so
+                // the timer arm below can still abort the tasks.
+                let client_side = join_result((&mut to_client).await);
+                let exit_side = join_result((&mut to_exit).await);
+                match (client_side, exit_side) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(e), _) => Err(e),
+                    (_, Err(e)) => Err(e),
                 }
-            }
+            } => return copy_result,
             _ = tokio::time::sleep(poll) => {
                 let now = tokio::time::Instant::now();
                 let seen = moved.load(Ordering::Relaxed);
@@ -1700,14 +1719,16 @@ async fn relay_with_idle_bounds(
                     last_progress = now;
                 }
                 if now.duration_since(started) >= total {
-                    copy.abort();
+                    to_exit.abort();
+                    to_client.abort();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "relay exceeded its total time backstop",
                     ));
                 }
                 if now.duration_since(last_progress) >= idle {
-                    copy.abort();
+                    to_exit.abort();
+                    to_client.abort();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "relay idle past its inactivity bound",
@@ -1716,6 +1737,29 @@ async fn relay_with_idle_bounds(
             }
         }
     }
+}
+
+/// A copy direction's outcome, with a panicked task reported as an error
+/// (never as success — the relay did not finish).
+fn join_result(joined: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
+    match joined {
+        Ok(result) => result,
+        Err(j) => Err(std::io::Error::other(format!(
+            "relay copy task failed: {j}"
+        ))),
+    }
+}
+
+/// Copy one direction until EOF (then shut the writer so the far end sees
+/// EOF) or error. Runs as its own task so it has its own scheduler budget.
+async fn copy_half<R, W>(reader: R, mut writer: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = tokio::io::BufReader::with_capacity(RELAY_COPY_BUF, reader);
+    tokio::io::copy_buf(&mut reader, &mut writer).await?;
+    writer.shutdown().await
 }
 
 #[cfg(test)]

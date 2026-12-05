@@ -174,12 +174,15 @@ pub struct WireguardHop {
     inner: Arc<HopInner>,
     events: tokio::sync::broadcast::Sender<HopEvent>,
     pump: PumpGuard,
+    /// The receiver's periodic ACK task (see [`stream::StreamTable::start_acks`]).
+    acks: PumpGuard,
 }
 
-/// Keeps the pump task alive for the hop's lifetime and aborts it on drop.
+/// Keeps a hop task alive for the hop's lifetime and aborts it on drop.
 /// `bring_up` holds this guard across the handshake wait so a dropped
-/// build-future (engine timeout race) aborts the pump immediately instead
-/// of leaving a detached task retransmitting handshakes forever.
+/// build-future (engine timeout race) aborts the task immediately instead
+/// of leaving it detached — a pump retransmitting handshakes forever, or
+/// an ACK timer ticking for a hop that never existed.
 struct PumpGuard {
     abort: tokio::task::AbortHandle,
 }
@@ -209,6 +212,11 @@ struct HopInner {
     tx: tokio::sync::mpsc::Sender<EgressItem>,
 }
 
+/// Most datagrams one receive takes off the uplink without yielding. The
+/// kernel buffer is only a few tunnel datagrams deep, so it is drained dry
+/// each time; the bound keeps one hot peer from monopolizing the task.
+const INGRESS_DRAIN_BURST: usize = 64;
+
 /// Packet uplink for the boringtun pump (US3 T058 nesting): an OS UDP socket
 /// when the carrier is direct, a carrier flow when nested. Both expose the
 /// same send/recv shape, so the pump is uplink-agnostic.
@@ -216,11 +224,49 @@ struct HopInner {
 trait PacketSock: Send + Sync {
     async fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> std::io::Result<()>;
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
+    /// Non-blocking receive: `WouldBlock` when nothing is queued. The pump
+    /// drains the kernel buffer dry after every awaitable receive. Defaulted
+    /// so uplinks without a non-blocking path keep the await-only behavior.
+    fn try_recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "uplink has no non-blocking receive",
+        ))
+    }
     fn local_addr(&self) -> std::io::Result<SocketAddr>;
 }
 
 struct OsSock {
     socket: Arc<tokio::net::UdpSocket>,
+}
+
+/// The tunnel's OS uplink receive buffer. The kernel default is tiny —
+/// measured 65536 B on Windows — against 8 KiB tunnel datagrams: about
+/// eight datagrams, so one egress burst on a busy peer overflows it and
+/// every overflow is a frame the ACK layer must retransmit (a lost frame
+/// costs an RTO instead of stalling the stream, but avoiding avoidable
+/// loss is cheaper than recovering it). 4 MiB ≈ 500 datagrams; the OS
+/// clamps to its own maximum, and failure to set it is not fatal (the ACK
+/// layer still recovers).
+const UPLINK_RCVBUF: usize = 4 * 1024 * 1024;
+
+/// Bind the WireGuard uplink with [`UPLINK_RCVBUF`]. Best-effort: a
+/// refused buffer size only means the ACK layer absorbs more loss.
+async fn bind_uplink(bind: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        match bind {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    // Best-effort: the ACK layer still recovers if the OS clamps or
+    // refuses this.
+    let _ = socket.set_recv_buffer_size(UPLINK_RCVBUF);
+    socket.bind(&socket2::SockAddr::from(bind))?;
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket.into())
 }
 
 #[async_trait::async_trait]
@@ -231,6 +277,10 @@ impl PacketSock for OsSock {
 
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         self.socket.recv_from(buf).await
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.socket.try_recv_from(buf)
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -411,11 +461,7 @@ impl WireguardHop {
         } else {
             let bind: SocketAddr = unspecified_bind(&endpoint);
             Arc::new(OsSock {
-                socket: Arc::new(
-                    tokio::net::UdpSocket::bind(bind)
-                        .await
-                        .map_err(HopError::from)?,
-                ),
+                socket: Arc::new(bind_uplink(bind).await.map_err(HopError::from)?),
             })
         };
         // Obfuscation junk trains (US5 T070/T071): pre-handshake random-size
@@ -454,6 +500,17 @@ impl WireguardHop {
             streams,
             tx,
         });
+        // The receiver's periodic ACK task (lost-ACK recovery). Aborted with
+        // the hop through the same guard as the pump.
+        let ack_guard = PumpGuard {
+            abort: inner.streams.start_acks(Arc::new(EgressTx {
+                hop_id: hop_id.to_string(),
+                inner: inner.clone(),
+            })),
+        };
+        // The hop keeps its own guard after bring-up; this one only covers
+        // the handshake wait (a dropped build future must stop the timer).
+        let ack_abort = ack_guard.abort.clone();
 
         // Initiate the handshake immediately (lock released before await).
         // Scratch is thread-local-reused, not allocated per call (#15).
@@ -516,6 +573,7 @@ impl WireguardHop {
         .is_ok();
         if !ok {
             drop(pump_guard);
+            // `ack_guard` aborts on drop at the end of this block.
             return Err(HopError::transport(
                 hop_id.to_string(),
                 format!("wireguard handshake to {endpoint} timed out (unreachable transport)"),
@@ -526,6 +584,7 @@ impl WireguardHop {
             hop_id: hop_id.to_string(),
         });
         pump_guard.forget();
+        ack_guard.forget();
         Ok(Arc::new(WireguardHop {
             hop_id: hop_id.to_string(),
             inner,
@@ -533,6 +592,7 @@ impl WireguardHop {
             pump: PumpGuard {
                 abort: pump.abort_handle(),
             },
+            acks: PumpGuard { abort: ack_abort },
         }))
     }
 }
@@ -665,12 +725,16 @@ async fn pump_loop(
     events: tokio::sync::broadcast::Sender<HopEvent>,
     hop_id: String,
 ) {
-    // Reused 64K buffers, allocated once per pump task — never per packet
-    // (#15 perf batch: per-packet 64K zeroing was the top hotspot in #10).
-    // `buf`/`plain`/`tick_dst` are each consumed synchronously before the
-    // next iteration, so reuse is race-free on this single task.
-    let mut buf = vec![0u8; 65535];
-    let mut plain = vec![0u8; 65535];
+    // Receive runs in its OWN task. It used to alternate with transmit in
+    // one select loop: a burst in either direction starved the other, and
+    // the kernel UDP receive buffer (a handful of 8 KiB tunnel datagrams
+    // by default) overflowed — every overflow a frame this carrier never
+    // re-delivers, so a streaming transfer stalled within ~64 KiB. With
+    // the receive side dedicated, transmit bursts cannot stop the drain.
+    let mut ingress = tokio::spawn(ingress_loop(inner.clone(), events.clone(), hop_id.clone()));
+    // Reused 64K tick scratch, allocated once per pump task — never per
+    // tick (#15 perf batch). Consumed synchronously before the next
+    // iteration, so reuse is race-free on this single task.
     let mut tick_dst = vec![0u8; 65535];
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -720,7 +784,7 @@ async fn pump_loop(
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                         // Windows: ICMP feedback surfaces on UDP sends as
                         // ConnectionReset — routine transient, like the recv
-                        // path above. The packet is lost; WireGuard's
+                        // path. The packet is lost; WireGuard's
                         // retransmit/keepalive timers recover.
                     }
                     Ok(Err(e)) => {
@@ -744,29 +808,75 @@ async fn pump_loop(
                     }
                 }
             }
-            recvd = inner.udp.recv_from(&mut buf) => {
-                match recvd {
-                    Ok((n, src)) => {
-                        handle_inbound(&inner, &events, &hop_id, src, &mut buf[..n], &mut plain);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                        // Windows: an ICMP port-unreachable lands on the
-                        // unconnected socket as ConnectionReset — a routine
-                        // transient, never a pump exit.
-                        continue;
-                    }
-                    Err(e) => {
-                        // Terminal recv failure: report like every other
-                        // failure path instead of exiting silently with
-                        // health green and streams parked forever.
-                        let cause = format!("uplink recv failed: {e}");
-                        let _ = events.send(HopEvent::Failed {
-                            hop_id: hop_id.clone(),
-                            cause,
-                        });
-                        break;
+            ingressed = &mut ingress => {
+                // The receive task ended: it already reported `Failed` on
+                // the bus for a terminal error (a cancelled task carries no
+                // report). Either way nothing can flow without it.
+                if ingressed.is_err() {
+                    let _ = events.send(HopEvent::Failed {
+                        hop_id: hop_id.clone(),
+                        cause: "uplink receive task stopped unexpectedly".to_string(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    ingress.abort();
+}
+
+/// The hop's dedicated receive side: decapsulate and dispatch everything
+/// the uplink delivers, as fast as it arrives. Replies (handshake
+/// responses, cookies) are enqueued for the transmit loop — never sent
+/// directly, so FIFO order against data is preserved. Ends on a terminal
+/// receive error (after reporting it) or when the hop is gone.
+async fn ingress_loop(
+    inner: std::sync::Weak<HopInner>,
+    events: tokio::sync::broadcast::Sender<HopEvent>,
+    hop_id: String,
+) {
+    // Reused 64K buffers, allocated once per task — never per packet (#15
+    // perf batch: per-packet 64K zeroing was the top hotspot in #10). Both
+    // are consumed synchronously before the next receive, so reuse is
+    // race-free on this single task.
+    let mut buf = vec![0u8; 65535];
+    let mut plain = vec![0u8; 65535];
+    loop {
+        let Some(inner) = inner.upgrade() else {
+            break;
+        };
+        let recvd = inner.udp.recv_from(&mut buf).await;
+        match recvd {
+            Ok((n, src)) => {
+                handle_inbound(&inner, &events, &hop_id, src, &mut buf[..n], &mut plain);
+                // Drain what queued up while this datagram was processed:
+                // the kernel buffer is a few datagrams deep, and each
+                // overflow is a frame nothing re-delivers.
+                for _ in 0..INGRESS_DRAIN_BURST {
+                    match inner.udp.try_recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            handle_inbound(&inner, &events, &hop_id, src, &mut buf[..n], &mut plain)
+                        }
+                        Err(_) => break,
                     }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                // Windows: an ICMP port-unreachable lands on the unconnected
+                // socket as ConnectionReset — a routine transient, never a
+                // pump exit.
+                continue;
+            }
+            Err(e) => {
+                // Terminal recv failure: report like every other failure
+                // path instead of exiting silently with health green and
+                // streams parked forever.
+                let cause = format!("uplink recv failed: {e}");
+                let _ = events.send(HopEvent::Failed {
+                    hop_id: hop_id.clone(),
+                    cause,
+                });
+                break;
             }
         }
     }
@@ -806,7 +916,17 @@ fn handle_inbound(
                     data.first().copied().unwrap_or(0)
                 );
             }
-            if let Err(e) = stream::dispatch(&inner.streams, inner_frame) {
+            if let Err(e) = stream::dispatch_with_acks(&inner.streams, inner_frame).map(|acks| {
+                // ACKs ride the same FIFO egress queue as data. Best-effort
+                // on a full queue: the periodic ACK task repeats them.
+                let tx = EgressTx {
+                    hop_id: hop_id.to_string(),
+                    inner: inner.clone(),
+                };
+                for ack in acks {
+                    let _ = tx.try_send_frame(ack);
+                }
+            }) {
                 let _ = events.send(HopEvent::Failed {
                     hop_id: hop_id.to_string(),
                     cause: e,
@@ -866,6 +986,7 @@ impl RunningHop for WireguardHop {
 
     async fn stop(&self) -> Result<(), HopError> {
         self.pump.abort.abort();
+        self.acks.abort.abort();
         // Clear the stream table: dropping the entries closes the per-lane
         // channels, so parked readers see EOF/error instead of parking
         // forever with writes already failing `Closed`.

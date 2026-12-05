@@ -1,8 +1,10 @@
 [package]
 name = "qcore-transport-wireguard"
 # Independent versioning (constitution): 0.2.0 for the R2 Rust API breaks
-# (WireguardHop/Modes surface changes). The wire protocol is unchanged.
-version = "0.2.0"
+# (WireguardHop/Modes surface changes). 0.3.0: the channel framing gained
+# ACK/retransmit (new ACK frame, bounded send window) — a wire-format break
+# against an older qcore peer, and `WgTcpStream` gained private fields only.
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 
@@ -12,6 +14,9 @@ async-trait = { workspace = true }
 boringtun = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
+# Uplink SO_RCVBUF sizing (see UPLINK_RCVBUF): the kernel default is ~8
+# tunnel datagrams, which a single egress burst overflows.
+socket2 = "0.6"
 tokio = { workspace = true }
 
 [dev-dependencies]

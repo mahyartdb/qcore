@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "qcore-transport-wireguard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "boringtun",
@@ -3093,6 +3093,7 @@ dependencies = [
  "getrandom 0.4.3",
  "mock_instant",
  "qcore-transport-api",
+ "socket2",
  "tokio",
 ]
 

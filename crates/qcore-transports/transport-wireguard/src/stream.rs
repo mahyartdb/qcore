@@ -11,10 +11,27 @@
 //! - DATA  `[0x02][stream u32][seq u32][payload]`
 //! - FIN   `[0x03][stream u32]`
 //! - DGRAM `[0x04][dst_len u8][dst "ip:port" utf8][payload]`
+//! - ACK   `[0x05][stream u32][cum u32]` — cum = next in-order seq the
+//!   sender of this frame expects, i.e. every DATA seq < cum was received.
 //!
-//! Delivery is in-order per stream with a small reorder buffer. Reliability
-//! beyond the carrier's is out of scope for v1 (loopback/LAN carriers are
-//! lossless; loss stalls a stream — documented, never silent corruption).
+//! Delivery is in-order per stream, and DATA is reliable end-to-end between
+//! qcore peers (Go-Back-N on cumulative ACKs): the sender keeps a bounded
+//! unacked window ([`SEND_WINDOW`]) and re-sends all of it when no ACK has
+//! advanced it for [`RETRANSMIT_TIMEOUT`]; the receiver ACKs the next
+//! in-order seq it expects ([`ACK_EVERY`] frames and when its lane drains,
+//! repeated by a timer so a lost ACK cannot stall the sender). A lost
+//! datagram therefore costs one retransmit timeout instead of stalling the
+//! stream forever — the pre-ACK design died at the first carrier drop,
+//! which deadlocked every streaming transfer. The framing only ever runs
+//! qcore↔qcore (the peer must parse these frames), so there is nothing to
+//! negotiate: both ends of a tunnel are built from this crate. Foreign
+//! WireGuard peers never see this layer. Duplicate DATA (a retransmission
+//! of something already delivered) is ignored, never counted as loss.
+//!
+//! Reliability scope: DATA only. DGRAM stays best-effort (UDP-like). FIN
+//! is sent only once the writer's unacked window is empty, because the
+//! receiver tears its lane down on FIN and would discard any DATA that
+//! arrived after it; `poll_shutdown` therefore parks until the last ACK.
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -29,11 +46,36 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 
-const OPEN: u8 = 0x01;
-const DATA: u8 = 0x02;
+pub(crate) const OPEN: u8 = 0x01;
+pub(crate) const DATA: u8 = 0x02;
 const FIN: u8 = 0x03;
-const DGRAM: u8 = 0x04;
+pub(crate) const DGRAM: u8 = 0x04;
+const ACK: u8 = 0x05;
+
+/// Unacked DATA frames a sender may have in flight per stream. Also the
+/// retransmit unit (Go-Back-N): a timeout re-sends the whole window, and a
+/// receiver that already buffered part of it discards the duplicates. Must
+/// stay below [`REORDER_WINDOW`] so a full window of out-of-order frames
+/// always fits the receiver's reorder buffer.
+const SEND_WINDOW: usize = 64;
+
+/// How long the sender waits for ACK progress before re-sending its
+/// unacked window. Loopback RTT is well under a millisecond and a WAN RTT
+/// is a few hundred, so 25 ms recovers a loopback drop in a few ticks
+/// without spurious resends on a slow path (a resend is discarded, not
+/// harmful).
+pub(crate) const RETRANSMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The receiver ACKs after this many in-order DATA frames (and whenever
+/// its lane drains, and on a repeat timer): few enough to be cheap on a
+/// fast link, frequent enough that one lost ACK costs one timer tick.
+const ACK_EVERY: u32 = 16;
+
+/// How often a receiver with an open, un-ACKed position repeats its ACK.
+/// Covers a lost ACK and a sender that retransmits after a stall.
+const ACK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Per-stream in-order lane cap (#12 queue decision: bounded-block). Matches
 /// the reorder window below (1024 seqs): a reader more than a full window
@@ -147,7 +189,7 @@ pub trait FrameSender: Send + Sync {
     fn congestion_waiter(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 
-enum StreamMsg {
+pub(crate) enum StreamMsg {
     /// One in-order payload chunk. `Bytes` (not `Vec<u8>`): the dispatch
     /// path hands over its owned frame buffer zero-copy (`Bytes::from`)
     /// and slices the header off by refcount, so queueing never copies.
@@ -161,7 +203,84 @@ struct StreamEntry {
     /// Next sequence number the reader expects.
     expect: u32,
     pending: BTreeMap<u32, Bytes>,
+    /// The IN-ORDER chunk a `Full` lane could not take. Held (one slot,
+    /// bounded) instead of dropped: a slow reader is congestion, not loss,
+    /// and nothing on this carrier re-delivers. The reader re-queues it as
+    /// soon as it frees a slot ([`StreamEntry::advance`]). `Some` always
+    /// means the chunk's seq == `expect`.
+    held: Option<Bytes>,
+    /// In-order frames delivered since the last ACK. ACKs go out every
+    /// [`ACK_EVERY`], so a fast stream does not pay one ACK per frame.
+    since_ack: u32,
+    /// Present only on streams THIS side opened: the unacked window an
+    /// inbound ACK advances. `None` on inbound lanes (they only receive).
+    send: Option<Arc<Mutex<SendState>>>,
 }
+
+impl StreamEntry {
+    /// Deliver in-order chunks as far as the lane allows: `held` first (if
+    /// any), then every contiguous successor in `pending`. Stops with the
+    /// un-queueable chunk back in `held` — never loses it. Returns true if
+    /// a chunk was held back (the congestion signal callers count).
+    fn advance(&mut self) -> bool {
+        loop {
+            let next = match self.held.take() {
+                Some(chunk) => chunk,
+                None => match self.pending.remove(&self.expect) {
+                    Some(chunk) => chunk,
+                    None => return false,
+                },
+            };
+            match self.tx.try_send(StreamMsg::Data(next)) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(StreamMsg::Data(chunk))) => {
+                    self.held = Some(chunk);
+                    return true;
+                }
+                // Closed (reader gone) or a non-DATA message: nothing left
+                // to deliver to. The lane is being torn down.
+                Err(_) => return false,
+            }
+            self.expect = self.expect.wrapping_add(1);
+            self.since_ack = self.since_ack.wrapping_add(1);
+        }
+    }
+}
+
+/// A sender's unacked DATA, shared with the receiver of this stream's ACKs
+/// (`dispatch`). Go-Back-N: `base` is the oldest unacked seq, `queue` holds
+/// exactly `write_seq - base` frames in send order, and `last_progress` is
+/// when an ACK last moved `base` (the retransmit timer restarts from it).
+pub(crate) struct SendState {
+    pub(crate) base: u32,
+    pub(crate) queue: VecDeque<Bytes>,
+    pub(crate) last_progress: std::time::Instant,
+    /// Wakes the writer: an ACK freed window space, or the retransmit
+    /// timer fired. Registered by `poll_write`/`poll_shutdown` on return.
+    waker: Option<std::task::Waker>,
+}
+
+/// One ACK frame: the next in-order seq this side expects on `id`, plus
+/// the direction it confirms. One stream carries both directions' DATA
+/// (SOCKS request + response), each with its own seq space on the same
+/// id — so an ACK must say WHICH seq space it confirms, or an echo peer's
+/// ACK of received DATA would be misread as advancing the ACKer's own
+/// send window. `dir` is always [`ACK_DIR_DATA`]: this ACK confirms the
+/// DATA frames the PEER sent on this id (the ACK generator is their
+/// receiver). The peer applies it to its send window for this id.
+pub(crate) fn ack_frame(id: u32, cum: u32) -> Vec<u8> {
+    let mut f = Vec::with_capacity(10);
+    f.push(ACK);
+    f.extend_from_slice(&id.to_be_bytes());
+    f.extend_from_slice(&cum.to_be_bytes());
+    f.push(ACK_DIR_DATA);
+    f
+}
+
+/// ACK `dir` value: confirms the DATA frames the peer sent on this id
+/// (the generator received them). There is no other direction: an ACK is
+/// always generated by the receiver of DATA.
+pub(crate) const ACK_DIR_DATA: u8 = 1;
 
 /// Demultiplexing table shared by one hop.
 pub struct StreamTable {
@@ -181,6 +300,9 @@ pub struct StreamTable {
     /// Remote OPENs rejected for naming a locally-allocated id (finding 3
     /// fail-closed accounting).
     rejected_opens: AtomicU64,
+    /// Cumulative in-order chunks held back by a slow reader (delivered
+    /// later, never lost).
+    stream_deferrals: AtomicU64,
 }
 
 struct TableInner {
@@ -213,6 +335,7 @@ impl StreamTable {
             stream_drops: AtomicU64::new(0),
             dgram_drops: AtomicU64::new(0),
             rejected_opens: AtomicU64::new(0),
+            stream_deferrals: AtomicU64::new(0),
         }
     }
 
@@ -224,6 +347,85 @@ impl StreamTable {
     /// it; `None` (tests, table-only use) means count without emitting.
     pub fn observe(&self, hop_id: String, events: tokio::sync::broadcast::Sender<HopEvent>) {
         *self.sink.lock().unwrap() = Some((hop_id, events));
+    }
+
+    /// Start the receiver's periodic ACK task (hop bring-up). Every
+    /// [`ACK_INTERVAL`] it repeats the current ACK for each lane whose
+    /// position the peer may not know yet — frames delivered since its
+    /// last ACK, or a gap (buffered out-of-order frames) the sender must
+    /// refill. This is what makes a lost ACK recoverable: without it one
+    /// dropped ACK frame would park the peer's window until its own
+    /// retransmit timer, every time. Returns the abort handle (hop stop).
+    pub fn start_acks(self: &Arc<Self>, send: SendFrame) -> tokio::task::AbortHandle {
+        let table = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ACK_INTERVAL).await;
+                let Some(table) = table.upgrade() else {
+                    break;
+                };
+                for frame in table.pending_acks() {
+                    // A full egress queue is not an error: the next tick
+                    // repeats the ACK.
+                    let _ = send.try_send_frame(frame);
+                }
+            }
+        })
+        .abort_handle()
+    }
+
+    /// One ACK per lane with an unreported position (see [`Self::start_acks`]).
+    fn pending_acks(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut t = self.inner.lock().unwrap();
+        for (id, entry) in t.streams.iter_mut() {
+            if entry.since_ack > 0 || !entry.pending.is_empty() {
+                out.push(ack_frame(*id, entry.expect));
+                entry.since_ack = 0;
+            }
+        }
+        out
+    }
+
+    /// Attach a live lane plus a send window for `id` (test peer: an echo
+    /// server that both receives and replies on one stream). Returns the
+    /// window, the lane's receiver, and the next echo seq.
+    ///
+    /// A lane created by `dispatch`'s OPEN arm drops its receiver (inbound
+    /// streams are write-only locally), which would make `advance` see
+    /// `Closed` and never move the cursor — the peer's send window would
+    /// then stall at [`SEND_WINDOW`] frames forever. This helper keeps the
+    /// receiver so the peer can actually drain the lane.
+    pub(crate) fn attach_lane(
+        &self,
+        id: u32,
+    ) -> (
+        Arc<Mutex<SendState>>,
+        tokio::sync::mpsc::Receiver<StreamMsg>,
+    ) {
+        let state = Arc::new(Mutex::new(SendState {
+            base: 0,
+            queue: VecDeque::new(),
+            last_progress: Instant::now(),
+            waker: None,
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_CAP);
+        let mut t = self.inner.lock().unwrap();
+        // Replace any lane `dispatch`'s OPEN arm already created: that one
+        // dropped its receiver (write-only inbound), and keeping it would
+        // leave `advance` seeing `Closed` and the peer's window stalled.
+        t.streams.insert(
+            id,
+            StreamEntry {
+                tx,
+                expect: 0,
+                pending: BTreeMap::new(),
+                held: None,
+                since_ack: 0,
+                send: Some(state.clone()),
+            },
+        );
+        (state, rx)
     }
 
     /// Cumulative stream-lane drops since creation.
@@ -240,6 +442,21 @@ impl StreamTable {
     /// stream id since creation (finding 3 accounting).
     pub fn rejected_opens(&self) -> u64 {
         self.rejected_opens.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative in-order chunks held back by a slow reader since creation
+    /// (delivered later, never lost — so they are not in `stream_drops`).
+    pub fn stream_deferrals(&self) -> u64 {
+        self.stream_deferrals.load(Ordering::Relaxed)
+    }
+
+    /// The reader of `id` took a chunk, freeing a lane slot: release the
+    /// chunk `dispatch` held when the lane was full. Synchronous; the table
+    /// lock is held only for the queue step (never across an await).
+    fn resume_held(&self, id: u32) {
+        if let Some(entry) = self.inner.lock().unwrap().streams.get_mut(&id) {
+            entry.advance();
+        }
     }
 
     /// The locally allocated id space: odd for the handshake initiator,
@@ -297,9 +514,19 @@ impl Default for StreamTable {
 /// allocation (the pump's copy out of its reused decrypt buffer is the one
 /// and only copy on ingress) and `slice` drops the 9-byte DATA header by
 /// refcount — the pre-`Bytes` code copied the payload a second time here.
+///
+/// The pump uses [`dispatch_with_acks`], which also returns the ACK frames
+/// this frame makes due; this entry point drops them (fine wherever no
+/// peer is waiting on ACKs: unit tests, one-way use).
 pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
+    dispatch_with_acks(table, frame).map(|_| ())
+}
+
+/// [`dispatch`], returning the channel frames (ACKs) the caller must send
+/// back in response, in order.
+pub fn dispatch_with_acks(table: &StreamTable, frame: Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
     if frame.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     match frame[0] {
         OPEN => {
@@ -312,7 +539,7 @@ pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
             // reject (never insert over a local lane) and count.
             if id & 1 == table.allocates_parity() {
                 table.rejected_opens.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                return Ok(Vec::new());
             }
             let mut t = table.inner.lock().unwrap();
             if !t.streams.contains_key(&id) {
@@ -321,7 +548,7 @@ pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
                     // observable) instead of growing without bound.
                     drop(t);
                     table.record_stream_drops(1);
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let (tx, _) = tokio::sync::mpsc::channel(STREAM_QUEUE_CAP);
                 t.streams.insert(
@@ -330,14 +557,17 @@ pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
                         tx,
                         expect: 0,
                         pending: BTreeMap::new(),
+                        held: None,
+                        since_ack: 0,
+                        send: None,
                     },
                 );
             }
-            Ok(())
+            Ok(Vec::new())
         }
         DATA => {
             if frame.len() < 9 {
-                return Ok(());
+                return Ok(Vec::new());
             }
             // Guarded by the `frame.len() < 9` early return above.
             let id = u32::from_be_bytes(frame[1..5].try_into().expect("DATA header is 8 bytes"));
@@ -345,64 +575,116 @@ pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
             // Zero-copy handoff: no payload copy, header sliced by refcount.
             let payload = Bytes::from(frame).slice(9..);
             // Bounded lane: the queue step cannot block (sync path, table
-            // lock held). A full lane drops and counts — and, per the module
-            // contract (loss stalls a stream, never silent corruption), the
+            // lock held). A full lane must not grow — but on the IN-ORDER
+            // seq it is a slow reader, not a loss: the chunk is held (one
+            // slot) and delivered by the reader's next take. Per the module
+            // contract (loss stalls a stream, never silent corruption) the
             // in-order cursor is NOT advanced until the chunk is actually
-            // queued: advancing first would let seq N+1 take the slot the
-            // dropped N was re-delivered into, punching a hole the reader
-            // sees as corruption. A closed lane (reader gone) drops
-            // silently: only `Full` is congestion. Emission happens after
-            // the lock drops.
+            // queued: advancing first would let seq N+1 take the slot N was
+            // held for, punching a hole the reader sees as corruption. A
+            // closed lane (reader gone) drops silently.
             let mut dropped = 0u64;
-            {
+            let mut ack: Option<Vec<u8>> = None;
+            let held_back = {
                 let mut t = table.inner.lock().unwrap();
                 let Some(entry) = t.streams.get_mut(&id) else {
-                    return Ok(());
+                    return Ok(Vec::new());
                 };
-                // In-order delivery with reorder buffer.
-                if seq == entry.expect {
-                    match entry.tx.try_send(StreamMsg::Data(payload)) {
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            // Congested: the chunk is dropped, the cursor
-                            // stays on this seq, so the sender's stall-model
-                            // re-delivery can queue it (and the buffered
-                            // successors) once the lane drains.
-                            dropped += 1;
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                        Ok(()) => {
-                            entry.expect = entry.expect.wrapping_add(1);
-                            while let Some(next) = entry.pending.remove(&entry.expect) {
-                                match entry.tx.try_send(StreamMsg::Data(next)) {
-                                    Ok(()) => {
-                                        entry.expect = entry.expect.wrapping_add(1);
-                                    }
-                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                        dropped += 1;
-                                        break;
-                                    }
-                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                                }
-                            }
-                        }
+                let ahead = seq.wrapping_sub(entry.expect);
+                let behind = entry.expect.wrapping_sub(seq);
+                if ahead == 0 {
+                    // In-order: deliver it and whatever it unblocks.
+                    // A held chunk owns the in-order slot and the cursor
+                    // has not moved: this is a retransmission. Nothing to
+                    // do until the reader drains.
+                    let held_back = if entry.held.is_none() {
+                        entry.held = Some(payload);
+                        entry.advance()
+                    } else {
+                        false
+                    };
+                    // ACK when caught up (nothing buffered ahead, nothing
+                    // held): the sender's whole window may now be ackable,
+                    // and a stream that sends fewer than ACK_EVERY frames
+                    // and goes quiet — a one-frame request — must still be
+                    // confirmed, or its sender resends forever. Mid-stream,
+                    // the counter paces ACKs instead.
+                    let caught_up = entry.pending.is_empty() && entry.held.is_none();
+                    if caught_up || entry.since_ack >= ACK_EVERY {
+                        ack = Some(ack_frame(id, entry.expect));
+                        entry.since_ack = 0;
                     }
-                } else if seq.wrapping_sub(entry.expect) < REORDER_WINDOW {
+                    held_back
+                } else if ahead < REORDER_WINDOW {
+                    // Ahead of the cursor: its predecessor was lost. Buffer
+                    // it (a conforming sender's window is smaller than this
+                    // one, so it always fits) and repeat the ACK so the
+                    // sender resends now instead of on its full timer.
                     entry.pending.entry(seq).or_insert(payload);
+                    ack = Some(ack_frame(id, entry.expect));
+                    false
+                } else if behind < REORDER_WINDOW {
+                    // Recently delivered: a duplicate from a Go-Back-N
+                    // resend. Confirm the position so the sender advances.
+                    if entry.since_ack >= ACK_EVERY {
+                        ack = Some(ack_frame(id, entry.expect));
+                        entry.since_ack = 0;
+                    }
+                    false
                 } else {
-                    // Beyond the reorder window (finding 4): the cursor can
-                    // only advance via contiguous delivery, so a chunk this
-                    // far ahead can never be re-ordered into place — it is
-                    // unrecoverable here. Count it (surfaced as
-                    // `Congested`) instead of silently vanishing.
+                    // Farther than the reorder window in either direction,
+                    // which no conforming sender produces (its window is
+                    // smaller). Count it (surfaced as `Congested`) — never
+                    // buffer it.
                     dropped += 1;
+                    false
                 }
+            };
+            if held_back {
+                table.stream_deferrals.fetch_add(1, Ordering::Relaxed);
             }
             table.record_stream_drops(dropped);
-            Ok(())
+            Ok(ack.into_iter().collect())
+        }
+        ACK => {
+            // `[ACK][id u32][cum u32][dir u8]`; `dir` must name the DATA
+            // direction (see `ack_frame`). Anything else is dropped, never
+            // guessed: a misapplied ACK would silently free the wrong
+            // window slot.
+            if frame.len() < 10 || frame[9] != ACK_DIR_DATA {
+                return Ok(Vec::new());
+            }
+            // Guarded by the `frame.len() < 10` early return above.
+            let id = u32::from_be_bytes(frame[1..5].try_into().expect("ACK header is 8 bytes"));
+            let cum = u32::from_be_bytes(frame[5..9].try_into().expect("ACK header is 8 bytes"));
+            let t = table.inner.lock().unwrap();
+            let Some(entry) = t.streams.get(&id) else {
+                return Ok(Vec::new());
+            };
+            let Some(send) = entry.send.clone() else {
+                return Ok(Vec::new());
+            };
+            drop(t);
+            // `SendState` has its own lock (never held with the table lock:
+            // `dispatch` reads it only to clone the Arc, then releases).
+            let mut s = send.lock().unwrap();
+            let advanced = cum.wrapping_sub(s.base);
+            if advanced == 0 || advanced as usize > s.queue.len() {
+                return Ok(Vec::new()); // duplicate, stale, or impossible
+            }
+            for _ in 0..advanced {
+                s.queue.pop_front();
+            }
+            s.base = cum;
+            s.last_progress = std::time::Instant::now();
+            if let Some(waker) = s.waker.take() {
+                waker.wake();
+            }
+            Ok(Vec::new())
         }
         FIN => {
             if frame.len() < 5 {
-                return Ok(());
+                return Ok(Vec::new());
             }
             // Guarded by the `frame.len() < 5` early return above.
             let id = u32::from_be_bytes(frame[1..5].try_into().expect("FIN header is 4 bytes"));
@@ -413,15 +695,25 @@ pub fn dispatch(table: &StreamTable, frame: Vec<u8>) -> Result<(), String> {
                 // reader observes EOF via channel close either way.
                 let _ = entry.tx.try_send(StreamMsg::Fin);
             }
-            Ok(())
+            Ok(Vec::new())
         }
         DGRAM => {
             let (dst, payload) = parse_dgram(&frame[1..])?;
             let _ = table.dgrams.send((payload, dst));
-            Ok(())
+            Ok(Vec::new())
         }
-        _ => Ok(()),
+        _ => Ok(Vec::new()),
     }
+}
+
+/// Build one DATA frame (responder echo path and tests).
+pub(crate) fn data_frame_for(id: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(9 + payload.len());
+    f.push(DATA);
+    f.extend_from_slice(&id.to_be_bytes());
+    f.extend_from_slice(&seq.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
 }
 
 /// Parse a `[len u8][dst "ip:port" utf8]` tail shared by OPEN and DGRAM.
@@ -479,6 +771,13 @@ pub async fn open_stream(
     frame.extend_from_slice(dst_s.as_bytes());
     send.send_frame(frame).await.map_err(|e| e.to_string())?;
     let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_CAP);
+    let state = Arc::new(Mutex::new(SendState {
+        base: 0,
+        queue: VecDeque::new(),
+        last_progress: std::time::Instant::now(),
+        waker: None,
+    }));
+    let progress = Arc::new(tokio::sync::Notify::new());
     {
         let mut t = table.inner.lock().unwrap();
         // Same bound as inbound OPENs: an unbounded outbound burst is the
@@ -492,18 +791,106 @@ pub async fn open_stream(
                 tx,
                 expect: 0,
                 pending: BTreeMap::new(),
+                held: None,
+                since_ack: 0,
+                send: Some(state.clone()),
             },
         );
+    }
+    // Retransmit timer. Holds only a Weak to the stream's liveness token, so
+    // it ends on its own when the stream drops (no detached task per
+    // closed stream). It sleeps until `progress` is notified (a write made
+    // the window non-empty) or the retransmit deadline passes — an idle
+    // stream costs no wakeups at all.
+    let alive = Arc::new(());
+    {
+        let alive = Arc::downgrade(&alive);
+        let state = state.clone();
+        let progress = progress.clone();
+        let send = send.clone();
+        tokio::spawn(async move {
+            loop {
+                progress.notified().await;
+                // Track this window until it drains.
+                loop {
+                    let Some(_keep) = alive.upgrade() else {
+                        return;
+                    };
+                    let wait = {
+                        let s = state.lock().unwrap();
+                        if s.queue.is_empty() {
+                            None
+                        } else {
+                            Some(RETRANSMIT_TIMEOUT.saturating_sub(s.last_progress.elapsed()))
+                        }
+                    };
+                    let Some(wait) = wait else {
+                        break; // window drained: sleep until the next write
+                    };
+                    tokio::time::sleep(wait.max(RETRANSMIT_TICK)).await;
+                    let due = {
+                        let s = state.lock().unwrap();
+                        !s.queue.is_empty() && s.last_progress.elapsed() >= RETRANSMIT_TIMEOUT
+                    };
+                    if due {
+                        // Snapshot under the lock, resend OUTSIDE it: the
+                        // send chain returns through the peer's ACK and
+                        // re-locks this state — holding the lock across the
+                        // send would deadlock against our own recovery.
+                        let (base, chunks) = {
+                            let s = state.lock().unwrap();
+                            (s.base, s.queue.iter().cloned().collect::<Vec<_>>())
+                        };
+                        resend_window(&base, &chunks, id, &send);
+                        // Let a parked flush/shutdown re-evaluate: the
+                        // window may now be unrecoverable (peer gone), and
+                        // its caller must not hang on a wake that never
+                        // comes.
+                        let mut s = state.lock().unwrap();
+                        if let Some(waker) = s.waker.take() {
+                            waker.wake();
+                        }
+                    }
+                }
+            }
+        });
     }
     Ok(WgTcpStream {
         id,
         table: table.clone(),
         rx,
         send,
+        state,
+        progress,
+        // Dropped with the stream: the retransmit timer's Weak expires.
+        _alive: alive,
         read_buf: VecDeque::new(),
         eof: false,
         write_seq: AtomicU32::new(0),
     })
+}
+
+/// How often each sender checks its retransmit deadline. The timer
+/// sleeps the remaining time to the deadline, so this only bounds how much
+/// earlier than the deadline it may re-check after a partial wait.
+pub(crate) const RETRANSMIT_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Go-Back-N: resend the whole unacked window in seq order, from a
+/// snapshot taken under the window lock. The lock MUST NOT be held across
+/// the send: the resend's ACK returns through the link into this very
+/// window's lock, and holding it would deadlock the recovery.
+fn resend_window(base: &u32, chunks: &[Bytes], id: u32, send: &SendFrame) {
+    for (i, chunk) in chunks.iter().enumerate() {
+        let seq = base.wrapping_add(i as u32);
+        let mut frame = Vec::with_capacity(9 + chunk.len());
+        frame.push(DATA);
+        frame.extend_from_slice(&id.to_be_bytes());
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(chunk);
+        if send.try_send_frame(frame).is_err() {
+            break;
+        }
+    }
 }
 
 fn fresh_id(table: &StreamTable) -> u32 {
@@ -557,6 +944,15 @@ pub struct WgTcpStream {
     table: Arc<StreamTable>,
     rx: tokio::sync::mpsc::Receiver<StreamMsg>,
     send: SendFrame,
+    /// This stream's unacked window, shared with the ACK arm of
+    /// [`dispatch_with_acks`] (which advances it and wakes the writer).
+    state: Arc<Mutex<SendState>>,
+    /// Wakes the retransmit timer when a write makes the window non-empty
+    /// (an idle stream's timer sleeps and costs nothing).
+    progress: Arc<tokio::sync::Notify>,
+    /// Liveness token for the retransmit timer: it holds a Weak and exits
+    /// when this drops with the stream.
+    _alive: Arc<()>,
     /// Reassembly chunks in arrival order. `Bytes` chunks (not flat bytes):
     /// draining copies whole slices, never byte-by-byte.
     read_buf: VecDeque<Bytes>,
@@ -618,6 +1014,9 @@ impl tokio::io::AsyncRead for WgTcpStream {
                     if !data.is_empty() {
                         this.read_buf.push_back(data);
                     }
+                    // This take freed a lane slot: release the chunk
+                    // `dispatch` held when the lane was full.
+                    this.table.resume_held(this.id);
                 }
                 std::task::Poll::Ready(Some(StreamMsg::Fin)) | std::task::Poll::Ready(None) => {
                     this.eof = true;
@@ -638,15 +1037,39 @@ impl tokio::io::AsyncWrite for WgTcpStream {
         // (see WRITE_SEGMENT).
         let n = buf.len().min(WRITE_SEGMENT);
         let this = self.get_mut();
+        // Flow control: the unacked window is full. This is what keeps a
+        // fast writer from overrunning the peer's receive buffer — the
+        // loss that stalled every streaming transfer before ACKs existed.
+        // Park until an ACK (or a retransmit tick) frees space.
+        {
+            let mut s = this.state.lock().unwrap();
+            if s.queue.len() >= SEND_WINDOW {
+                s.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+        }
         // The seq is committed ONLY on an accepted frame (finding 2): the
         // pre-fix code consumed a seq via `fetch_add` before `try_send_frame`
         // and, on egress backpressure, dropped the frame while keeping the
         // seq — a permanent hole the receiver's in-order cursor parked on
-        // forever (no sender re-delivery exists at this layer). A
-        // backpressured write parks its waker and retries the SAME seq, so
-        // acceptance order equals seq order and the receiver never sees a
-        // gap (the retried frame is byte-identical: id, seq, payload).
+        // forever. A backpressured write parks its waker and retries the
+        // SAME seq, so acceptance order equals seq order and the receiver
+        // never sees a gap (the retried frame is byte-identical: id, seq,
+        // payload). The window records the frame BEFORE the send: an ACK
+        // generated inside the send chain must find the frame accounted
+        // for, or `advanced > queue.len()` would reject it as impossible.
         let seq = this.write_seq.load(Ordering::Relaxed);
+        let mut s = this.state.lock().unwrap();
+        s.queue.push_back(Bytes::copy_from_slice(&buf[..n]));
+        if s.queue.len() == 1 {
+            s.last_progress = std::time::Instant::now();
+            // Window just became non-empty: start the retransmit timer (it
+            // sleeps while nothing is unacked).
+            drop(s);
+            this.progress.notify_one();
+        } else {
+            drop(s);
+        }
         let mut frame = Vec::with_capacity(9 + n);
         frame.push(DATA);
         frame.extend_from_slice(&this.id.to_be_bytes());
@@ -654,16 +1077,16 @@ impl tokio::io::AsyncWrite for WgTcpStream {
         frame.extend_from_slice(&buf[..n]);
         match this.send.try_send_frame(frame) {
             Ok(()) => {
-                // Commit: this seq is now in flight.
+                // Commit: this seq is now in flight and unacked.
                 this.write_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
                 std::task::Poll::Ready(Ok(n))
             }
             Err(e) if e.is_backpressure() => {
-                // Park on queue space: exactly one waiter task per
-                // `Pending` (created only on a full queue), woken when
-                // `reserve` succeeds. The seq stays uncommitted until the
-                // retry lands. No busy-spin, no silent drop, no
-                // consumed-but-unsent seq.
+                // Egress-queue full (distinct from the window): the seq is
+                // uncommitted and the record comes back — the retry reuses
+                // this exact push. Park on queue space — exactly one
+                // waiter per `Pending`, woken when `reserve` succeeds.
+                this.state.lock().unwrap().queue.pop_back();
                 let waker = cx.waker().clone();
                 let waiter = this.send.congestion_waiter();
                 tokio::spawn(async move {
@@ -672,18 +1095,26 @@ impl tokio::io::AsyncWrite for WgTcpStream {
                 });
                 std::task::Poll::Pending
             }
-            Err(e) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                e.to_string(),
-            ))),
+            Err(e) => {
+                // Terminal: the frame never entered the egress queue and
+                // will never be ACKed — take the record back so the window
+                // is truthful.
+                this.state.lock().unwrap().queue.pop_back();
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    e.to_string(),
+                )))
+            }
         }
     }
 
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
+        // On a reliable stream "flushed" means the peer has it: wait for
+        // the unacked window to drain.
+        self.get_mut().await_window_drained(cx)
     }
 
     fn poll_shutdown(
@@ -691,6 +1122,9 @@ impl tokio::io::AsyncWrite for WgTcpStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        // FIN must not overtake unacked DATA: the receiver tears its lane
+        // down on FIN and would drop a later retransmission.
+        std::task::ready!(this.await_window_drained(cx))?;
         match this.send.try_send_frame(fin_frame(this.id)) {
             Ok(()) => std::task::Poll::Ready(Ok(())),
             Err(e) if e.is_backpressure() => {
@@ -707,6 +1141,22 @@ impl tokio::io::AsyncWrite for WgTcpStream {
                 e.to_string(),
             ))),
         }
+    }
+}
+
+impl WgTcpStream {
+    /// `Ready` once every DATA this stream sent has been ACKed; otherwise
+    /// parks the caller's waker on the window (an ACK wakes it).
+    fn await_window_drained(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut s = self.state.lock().unwrap();
+        if s.queue.is_empty() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        s.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
     }
 }
 
@@ -741,68 +1191,259 @@ mod tests {
         f
     }
 
-    /// Failing-first (#12 handoff): burst overflow on a bounded lane yields a
-    /// counted `Congested` event — never unbounded growth. Pre-fix this
-    /// failed: the lane was unbounded, so `stream_drops()` stayed 0 no
-    /// matter the burst. Stall-model adaptation: the cursor no longer
-    /// advances past a Full lane (loss stalls, never corrupts), so beyond
-    /// the first Full drop the burst's later seqs hold their place in the
-    /// bounded reorder window instead of serially dropping — exactly one
-    /// drop is counted and the rest stall for re-delivery.
+    /// One direction of an in-memory link between two peers' stream tables:
+    /// hands frames to the far side's `dispatch_with_acks` and routes the
+    /// ACKs that produces back through `back` (the reverse link). Same
+    /// shape as the pump, minus the tunnel. `drop_data` lists DATA seqs the
+    /// carrier loses; `hold_acks` keeps every ACK queued until released
+    /// (a window-bound test drives ACKs itself).
+    struct Link {
+        peer: Mutex<Arc<StreamTable>>,
+        back: Mutex<Option<Arc<Link>>>,
+        drop_data: Mutex<std::collections::HashSet<u32>>,
+        hold_acks: AtomicBool,
+        held_acks: Mutex<Vec<Vec<u8>>>,
+        sent: Mutex<Vec<(u8, u32)>>,
+    }
+
+    impl Link {
+        /// Two links joined into a bidirectional pair: `a` delivers to
+        /// `b`'s table, `b` delivers to `a`'s.
+        fn pair(a: Arc<StreamTable>, b: Arc<StreamTable>) -> (Arc<Link>, Arc<Link>) {
+            let a_side = Arc::new(Link {
+                peer: Mutex::new(b),
+                back: Mutex::new(None),
+                drop_data: Mutex::new(std::collections::HashSet::new()),
+                hold_acks: AtomicBool::new(false),
+                held_acks: Mutex::new(Vec::new()),
+                sent: Mutex::new(Vec::new()),
+            });
+            let b_side = Arc::new(Link {
+                peer: Mutex::new(a),
+                back: Mutex::new(Some(a_side.clone())),
+                drop_data: Mutex::new(std::collections::HashSet::new()),
+                hold_acks: AtomicBool::new(false),
+                held_acks: Mutex::new(Vec::new()),
+                sent: Mutex::new(Vec::new()),
+            });
+            *a_side.back.lock().unwrap() = Some(b_side.clone());
+            (a_side, b_side)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FrameSender for Link {
+        async fn send_frame(&self, frame: Vec<u8>) -> Result<(), HopError> {
+            self.try_send_frame(frame)
+        }
+        fn try_send_frame(&self, frame: Vec<u8>) -> Result<(), HopError> {
+            let (kind, seq) = (
+                frame[0],
+                if frame.len() >= 9 {
+                    u32::from_be_bytes(frame[5..9].try_into().expect("header"))
+                } else {
+                    0
+                },
+            );
+            self.sent.lock().unwrap().push((kind, seq));
+            if kind == DATA && self.drop_data.lock().unwrap().remove(&seq) {
+                return Ok(()); // the carrier loses this frame
+            }
+            let peer = self.peer.lock().unwrap().clone();
+            let acks = dispatch_with_acks(&peer, frame).expect("peer dispatches");
+            let back = self.back.lock().unwrap().clone();
+            for ack in acks {
+                if let Some(back) = &back {
+                    if self.hold_acks.load(Ordering::Relaxed) {
+                        self.held_acks.lock().unwrap().push(ack);
+                    } else {
+                        let _ = back.try_send_frame(ack);
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn congestion_waiter(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The receiving end of an inbound lane, as the production reader would
+    /// hold it. `open` inserts a lane for a PEER-allocated id (even, for a
+    /// responder-side table) and returns its receive handle.
+    fn open_inbound(table: &StreamTable, id: u32) -> tokio::sync::mpsc::Receiver<StreamMsg> {
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_CAP);
+        table.inner.lock().unwrap().streams.insert(
+            id,
+            StreamEntry {
+                tx,
+                expect: 0,
+                pending: BTreeMap::new(),
+                held: None,
+                since_ack: 0,
+                send: None,
+            },
+        );
+        rx
+    }
+
+    /// Flow control: a writer that outruns its ACKs parks once
+    /// [`SEND_WINDOW`] frames are unacked, and resumes when ACKs free the
+    /// window. This is what keeps a fast writer from overrunning the peer's
+    /// receive buffer — the burst loss that stalled every streaming
+    /// transfer before ACKs existed. Pre-fix `poll_write` grew the egress
+    /// queue without bound against the peer.
     #[tokio::test]
-    async fn burst_overflow_yields_counted_congested_event() {
+    async fn writer_parks_at_the_send_window_until_acks_free_it() {
+        let sender = Arc::new(StreamTable::new());
+        let receiver = Arc::new(StreamTable::new_with_side(StreamSide::Responder));
+        let (to_peer, _from_peer) = Link::pair(sender.clone(), receiver.clone());
+        // Hold every ACK: the window can only fill when nothing frees it.
+        to_peer.hold_acks.store(true, Ordering::Relaxed);
+        use tokio::io::AsyncWriteExt;
+        let mut stream = open_stream(
+            &sender,
+            "127.0.0.1:1".parse().unwrap(),
+            to_peer.clone() as SendFrame,
+        )
+        .await
+        .expect("opens");
+        // The lane holds the frames; the test's assertions read the
+        // sender's side (window + parked write), so the receiver is only a
+        // sink here. Held without reading: the lane is bounded (1024), the
+        // test writes at most SEND_WINDOW+1 frames.
+        let _lane = open_inbound(&receiver, stream.id);
+
+        // Fill the window (SEND_WINDOW unacked, ACKs held).
+        for i in 0..SEND_WINDOW as u32 {
+            stream
+                .write_all(&[i as u8; 4])
+                .await
+                .expect("window fills without parking");
+        }
+        // One more than the window must park (not error). The future is
+        // held, not dropped: a dropped write_all loses the buffer. It is
+        // awaited (not abandoned) once ACKs free the window.
+        {
+            let mut held_write = std::pin::pin!(stream.write_all(&[0x65u8; 4]));
+            match tokio::time::timeout(Duration::from_millis(150), held_write.as_mut()).await {
+                Ok(Ok(())) => panic!("write went through with a full window"),
+                Ok(Err(e)) => panic!("parked write failed: {e}"),
+                Err(_) => {} // parked, as required
+            }
+            // Release the held ACKs: the freed window wakes the parked
+            // write and it completes.
+            to_peer.hold_acks.store(false, Ordering::Relaxed);
+            {
+                let held = std::mem::take(&mut *to_peer.held_acks.lock().unwrap());
+                let back = to_peer.back.lock().unwrap().clone().expect("reverse link");
+                for ack in held {
+                    let _ = back.try_send_frame(ack);
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), held_write.as_mut())
+                .await
+                .expect("ACKs free the window")
+                .expect("window freed");
+        }
+        // Fully ACKed now: one more write goes through without parking.
+        stream.write_all(&[0xFF; 4]).await.expect("window freed");
+    }
+    /// Protocol test: one lost DATA frame must NOT stall the stream. The
+    /// sender's window parks at the gap until its retransmit timer fires,
+    /// the resend fills the hole, and every byte arrives in order. This is
+    /// the failure that deadlocked every streaming transfer before ACKs.
+    #[tokio::test]
+    async fn lost_data_frame_is_retransmitted_and_stream_completes() {
+        let sender = Arc::new(StreamTable::new());
+        let receiver = Arc::new(StreamTable::new_with_side(StreamSide::Responder));
+        let (to_peer, _from_peer) = Link::pair(sender.clone(), receiver.clone());
+        to_peer.drop_data.lock().unwrap().insert(3);
+        use tokio::io::AsyncWriteExt;
+        let mut stream = open_stream(
+            &sender,
+            "127.0.0.1:1".parse().unwrap(),
+            to_peer.clone() as SendFrame,
+        )
+        .await
+        .expect("opens");
+        // The sender opens an odd id (initiator space); the peer's lane for
+        // it is what the receiver reads.
+        let mut lane = open_inbound(&receiver, stream.id);
+
+        // Write 10 frames; seq 3 is lost on the wire.
+        for i in 0..10u8 {
+            stream.write_all(&[i; 4]).await.expect("write completes");
+        }
+        // Let the retransmit recover the loss.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Everything the receiver got, in order, byte-exact.
+        let mut got = Vec::new();
+        while let Ok(msg) = lane.try_recv() {
+            if let StreamMsg::Data(bytes) = msg {
+                got.extend_from_slice(&bytes);
+            }
+        }
+        let expect: Vec<u8> = (0..10u8).flat_map(|i| [i; 4]).collect();
+        assert_eq!(got, expect, "every byte arrives exactly once, in order");
+
+        // The lost frame was retransmitted: the link saw seq 3 twice.
+        let sent = to_peer.sent.lock().unwrap();
+        let seq3 = sent.iter().filter(|(k, s)| *k == DATA && *s == 3).count();
+        assert_eq!(seq3, 2, "the lost seq was re-sent exactly once: {sent:?}");
+    }
+
+    /// #12 handoff, revised: burst overflow on a bounded lane never grows
+    /// the lane and stays observable — but it is no longer LOSS. A reader
+    /// pinned shut fills the lane (STREAM_QUEUE_CAP), the next in-order
+    /// chunk is held in the one-slot `held`, and the rest of the burst
+    /// parks in the bounded reorder window. Nothing is dropped: on this
+    /// carrier nothing re-delivers, so a drop here used to kill the stream.
+    /// The hold is counted (`stream_deferrals`) so congestion stays visible.
+    #[tokio::test]
+    async fn burst_overflow_is_held_and_counted_never_lost() {
         let table = Arc::new(StreamTable::new());
-        let (events, rx) = tokio::sync::broadcast::channel(4096);
+        let (events, mut rx) = tokio::sync::broadcast::channel(4096);
         table.observe("wg-test-0".to_string(), events);
-        let rx = rx;
-        let mut rx = rx;
         let dst: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let send: SendFrame = Arc::new(StubSender);
         let stream = open_stream(&table, dst, send).await.expect("opens");
-        // Pin the reader shut: never poll `stream`, so the lane must absorb
-        // the whole burst or count the overflow.
+        // Pin the reader shut: never poll `stream`, so the lane must stay
+        // bounded under the whole burst.
         let id = stream.id;
         let _stream = stream; // held, never read
         let burst = STREAM_QUEUE_CAP + 76;
         for seq in 0..burst as u32 {
             dispatch(&table, data_frame(id, seq, b"x")).expect("dispatches");
         }
-        assert_eq!(
-            table.stream_drops(),
-            1,
-            "the Full seq is counted, the rest stall"
+        assert_eq!(table.stream_drops(), 0, "a slow reader never loses data");
+        assert_eq!(table.stream_deferrals(), 1, "the one held chunk is counted");
+        // No `Congested` event: `dropped` means DISCARDED, and nothing was.
+        // A hold self-heals on the next read, so it is not a fault to
+        // surface — but the event must never carry a false loss either.
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a pure hold emits no loss event"
         );
-        // The cursor is parked at the Full seq: re-delivering it after a
-        // drain must queue — no seq was silently skipped.
+        // The cursor is parked on the held seq: nothing was skipped.
+        let entry = table.inner.lock().unwrap();
+        let entry = entry.streams.get(&id).expect("lane alive");
         assert_eq!(
-            table
-                .inner
-                .lock()
-                .unwrap()
-                .streams
-                .get(&id)
-                .expect("lane alive")
-                .expect,
-            STREAM_QUEUE_CAP as u32,
-            "cursor stalls on the dropped seq, never advances past it"
+            entry.expect, STREAM_QUEUE_CAP as u32,
+            "cursor stalls on the held seq, never advances past it"
         );
-        // The last emission carries the cumulative total.
-        let mut max_seen = 0u64;
-        let mut seen_hop = String::new();
-        loop {
-            match rx.try_recv() {
-                Ok(HopEvent::Congested { hop_id, dropped }) => {
-                    max_seen = max_seen.max(dropped);
-                    seen_hop = hop_id;
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-            }
-        }
-        assert_eq!(max_seen, 1, "cumulative total survives bus lag");
-        assert_eq!(seen_hop, "wg-test-0");
+        assert!(
+            entry.held.is_some(),
+            "the in-order chunk is held for the reader"
+        );
+        assert!(
+            entry.pending.len() <= REORDER_WINDOW as usize,
+            "the reorder buffer stays bounded: {}",
+            entry.pending.len()
+        );
     }
 
     fn open_frame(id: u32) -> Vec<u8> {
@@ -820,8 +1461,9 @@ mod tests {
     /// cursor past it — pre-fix the cursor advanced before try_send, so a
     /// chunk dropped on Full let its successor deliver in its place and the
     /// reader saw a silent hole. Fill the lane to its last slot, hit Full on
-    /// the next in-order chunk, drain one, then re-deliver: the reader must
-    /// see the predecessor and then the re-delivered chunk — never a hole.
+    /// the next in-order chunk, then drain: the reader must see every chunk
+    /// in order with the held one after its predecessor — never a hole, and
+    /// with no sender re-delivery (this carrier has none).
     #[tokio::test]
     async fn full_lane_stalls_cursor_no_hole() {
         use tokio::io::AsyncReadExt;
@@ -835,21 +1477,17 @@ mod tests {
         for seq in 0..STREAM_QUEUE_CAP as u32 {
             dispatch(&table, data_frame(id, seq, b"x")).expect("dispatches");
         }
-        // Next in-order chunk hits Full: dropped + counted, cursor stays.
+        // Next in-order chunk hits Full: held, cursor stays, nothing lost.
         dispatch(&table, data_frame(id, STREAM_QUEUE_CAP as u32, b"late"))
-            .expect("full lane drops, not errors");
-        assert_eq!(table.stream_drops(), 1, "full is counted congestion");
+            .expect("full lane holds, not errors");
+        assert_eq!(table.stream_drops(), 0, "a held chunk is not a drop");
         // Drain exactly one chunk so exactly one slot frees.
         let mut first = [0u8; 1];
         let n = stream.read(&mut first).await.expect("one chunk");
         assert_eq!(&first[..n], b"x", "first in-order chunk");
-        // Stall model: the sender re-delivers the dropped seq once space
-        // exists. It must queue (cursor had stayed on it) and flush the
-        // buffered predecessors in order.
-        dispatch(&table, data_frame(id, STREAM_QUEUE_CAP as u32, b"late"))
-            .expect("re-delivery queues after drain");
+        // The reader's own take released the held chunk — no re-delivery.
         // Drain the rest byte-wise until the lane goes quiet: the tail must
-        // be the last pre-drop in-order chunk then the re-delivery — N then
+        // be the last pre-hold in-order chunk then the held chunk — N then
         // N+1, no hole.
         let mut got: Vec<u8> = Vec::new();
         let deadline = Duration::from_millis(300);
@@ -862,10 +1500,72 @@ mod tests {
         }
         assert!(
             got.len() >= 5 && &got[got.len() - 5..] == b"xlate",
-            "tail is the cap-1 chunk then the re-delivered late chunk, no hole: {:?}",
+            "tail is the cap-1 chunk then the held chunk, no hole: {:?}",
             String::from_utf8_lossy(&got[got.len().saturating_sub(10)..])
         );
-        assert_eq!(table.stream_drops(), 1, "re-delivery was not another drop");
+        assert_eq!(
+            got.len(),
+            STREAM_QUEUE_CAP + 3,
+            "every chunk was delivered exactly once: {} bytes",
+            got.len()
+        );
+        assert_eq!(table.stream_drops(), 0, "nothing was ever lost");
+    }
+
+    /// Local congestion must not lose data. A `Full` lane on the IN-ORDER
+    /// seq is a slow reader, not a lost frame: the chunk is held and
+    /// delivered as soon as the reader drains one slot — no sender
+    /// re-delivery needed. Pre-fix this failed: the frame was dropped and
+    /// the cursor parked on it forever, so a reader that briefly fell
+    /// behind killed its own stream.
+    #[tokio::test]
+    async fn full_lane_holds_in_order_chunk_and_delivers_on_drain() {
+        use tokio::io::AsyncReadExt;
+        let table = Arc::new(StreamTable::new());
+        let dst: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let send: SendFrame = Arc::new(StubSender);
+        let mut stream = open_stream(&table, dst, send).await.expect("opens");
+        let id = stream.id;
+        // Fill the lane to its bound.
+        for seq in 0..STREAM_QUEUE_CAP as u32 {
+            dispatch(&table, data_frame(id, seq, b"x")).expect("dispatches");
+        }
+        // One more IN-ORDER chunk hits Full: held, never dropped.
+        dispatch(&table, data_frame(id, STREAM_QUEUE_CAP as u32, b"held"))
+            .expect("full lane holds, not errors");
+        assert_eq!(
+            table.stream_drops(),
+            0,
+            "a slow reader is congestion, not loss"
+        );
+        assert!(
+            table.stream_deferrals() >= 1,
+            "the hold is counted (observable congestion)"
+        );
+        // Drain the whole lane byte-wise: every original chunk arrives, then
+        // the held chunk follows in order — no hole, no re-delivery.
+        let mut got: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8];
+        let deadline = Duration::from_secs(2);
+        loop {
+            match tokio::time::timeout(deadline, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        assert_eq!(
+            got.len(),
+            STREAM_QUEUE_CAP + 4,
+            "every queued chunk plus the held one is delivered: {} bytes",
+            got.len()
+        );
+        assert!(
+            got.ends_with(b"xheld"),
+            "the held chunk follows its predecessor in order: {:?}",
+            String::from_utf8_lossy(&got[got.len().saturating_sub(10)..])
+        );
+        assert_eq!(table.stream_drops(), 0, "nothing was ever lost");
     }
 
     #[test]

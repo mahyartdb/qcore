@@ -33,20 +33,6 @@ enum Stream {
 
 use Stream::{Stderr, Stdout};
 
-const QCORE_SYMBOLS: &[&str] = &[
-    "qcore_abi_version",
-    "qcore_engine_new",
-    "qcore_engine_free",
-    "qcore_engine_start",
-    "qcore_engine_status_json",
-    "qcore_engine_stop",
-    "qcore_scan",
-    "qcore_import_config",
-    "qcore_export_config",
-    "qcore_string_free",
-    "qcore_error_free",
-];
-
 fn targets() -> Vec<String> {
     TARGETS_TOML
         .lines()
@@ -403,34 +389,20 @@ mod serde_json_less {
 }
 
 /// Byte-scan a cdylib/dll/so for the required `qcore_*` exports (std-only;
-/// no binutils needed). Missing symbols fail the gate. The static list is
-/// itself cross-checked against `qcore.h` so list rot fails loudly instead
-/// of silently checking a stale set (binary scanning is inherently fuzzy:
+/// no binutils needed). Missing symbols fail the gate. The required set is
+/// read from `qcore.h` itself (see [`required_exports`]), so it can never
+/// drift from the declarations (binary scanning is inherently fuzzy:
 /// debug strings can false-positive, stripped ordinals can false-negative —
 /// the header/source cross-check in `abi-diff` is the precise gate, this is
 /// the artifact-presence backstop).
 pub fn check_cdylib_exports(path: &std::path::Path) -> Result<(), String> {
-    let header = std::fs::read_to_string("crates/qcore-ffi/qcore.h")
-        .map_err(|e| format!("read crates/qcore-ffi/qcore.h: {e}"))?;
-    for sym in QCORE_SYMBOLS {
-        if !header.contains(sym) {
-            return Err(format!(
-                "smoke symbol list drift: `{sym}` not declared in qcore.h"
-            ));
-        }
-    }
-    if QCORE_SYMBOLS.len() != 11 {
-        return Err(format!(
-            "smoke symbol list drift: {} symbols, want 11",
-            QCORE_SYMBOLS.len()
-        ));
-    }
+    let required = required_exports()?;
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let mut missing = Vec::new();
-    for sym in QCORE_SYMBOLS {
+    for sym in &required {
         if !text.contains(sym) {
-            missing.push(*sym);
+            missing.push(sym.as_str());
         }
     }
     if !missing.is_empty() {
@@ -443,11 +415,28 @@ pub fn check_cdylib_exports(path: &std::path::Path) -> Result<(), String> {
     println!(
         "smoke cdylib {}: {} exports ok",
         path.display(),
-        QCORE_SYMBOLS.len()
+        required.len()
     );
     Ok(())
 }
 
+/// The `qcore_*` functions a built cdylib must export: exactly the ones
+/// `qcore.h` declares. Read from the header itself — a hand-kept list
+/// drifted (`qcore_take_last_error` was declared and implemented but
+/// never scanned for in any built artifact).
+fn required_exports() -> Result<Vec<String>, String> {
+    let header = std::fs::read_to_string("crates/qcore-ffi/qcore.h")
+        .map_err(|e| format!("read crates/qcore-ffi/qcore.h: {e}"))?;
+    Ok(required_exports_from(&header))
+}
+
+/// The export set for a header's text: every declared `qcore_*` function.
+fn required_exports_from(header: &str) -> Vec<String> {
+    let mut symbols = crate::abi_diff::header_symbols(header);
+    symbols.sort_unstable();
+    symbols.dedup();
+    symbols
+}
 pub fn run(args: Vec<String>) -> super::anyhow::Result<()> {
     // Shared parser: both `--target X` and `--target=X` spellings; a
     // valueless flag errors instead of silently meaning native.
@@ -504,6 +493,7 @@ pub fn run(args: Vec<String>) -> super::anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::build::{artifact_dir, cdylib_name_for_triple, cross_cdylib_path};
+    use super::required_exports_from;
 
     #[test]
     fn native_debug_dir_for_smoke_gate() {
@@ -552,6 +542,27 @@ mod tests {
         assert_eq!(
             p,
             std::path::PathBuf::from("target/x86_64-unknown-linux-gnu/release/libqcore_ffi.so")
+        );
+    }
+
+    /// The artifact scan must cover every function `qcore.h` declares. A
+    /// hand-kept list drifted: `qcore_take_last_error` was declared and
+    /// implemented but never scanned for in any built cdylib, and the old
+    /// list-vs-header check only ran one way.
+    #[test]
+    fn required_exports_are_exactly_the_header_declarations() {
+        // Tests do not run from the repo root: locate the committed header
+        // through the crate.
+        let header_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/qcore-ffi/qcore.h");
+        let header = std::fs::read_to_string(&header_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", header_path.display()));
+        let got = required_exports_from(&header);
+        let mut want = crate::abi_diff::header_symbols(&header);
+        want.sort_unstable();
+        assert_eq!(
+            got, want,
+            "the scanned export set must be the header's declarations"
         );
     }
 }

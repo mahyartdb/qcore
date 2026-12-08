@@ -1,6 +1,6 @@
 # AGENTS.md — qcore
 
-Rust workspace (edition 2021, pinned toolchain `1.97.1` via `rust-toolchain.toml`). Multi-protocol VPN tunnel core: engine + plugin transports + CLI + C/JNI FFI.
+Rust workspace (edition 2021, pinned toolchain `1.100.1` via `rust-toolchain.toml`). Multi-protocol VPN tunnel core: engine + plugin transports + CLI + C/JNI FFI.
 
 ## A note from Mahyar
 

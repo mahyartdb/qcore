@@ -118,17 +118,30 @@ impl SidecarSupervisor {
         // Deliver the secret on stdin first (write-once). The handle is
         // kept in `RunningSidecar`: stdin stays open (some clients block on
         // EOF) and closes on teardown.
+        //
+        // Delivery is bounded by the readiness deadline: it runs before
+        // the handshake timer exists, and a sidecar that reads stdin only
+        // after its own init plus a secret larger than the pipe buffer
+        // would otherwise park this write indefinitely.
         let kept_stdin = if let Some(secret) = &self.config.secret {
             if let Some(mut stdin) = child.stdin.take() {
-                if let Err(e) = stdin.write_all(&secret.payload).await {
+                let deliver = async {
+                    stdin.write_all(&secret.payload).await?;
+                    stdin.write_all(b"\n").await
+                };
+                let delivered = tokio::time::timeout(self.config.ready_timeout, deliver).await;
+                let failure = match delivered {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("sidecar `{label}`: stdin secret delivery: {e}")),
+                    Err(_) => Some(format!(
+                        "sidecar `{label}`: stdin secret delivery timed out after {:?}",
+                        self.config.ready_timeout
+                    )),
+                };
+                if let Some(msg) = failure {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Err(format!("sidecar `{label}`: stdin secret delivery: {e}"));
-                }
-                if let Err(e) = stdin.write_all(b"\n").await {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(format!("sidecar `{label}`: stdin secret delivery: {e}"));
+                    return Err(msg);
                 }
                 Some(stdin)
             } else {
@@ -145,75 +158,114 @@ impl SidecarSupervisor {
             .stdout
             .take()
             .ok_or_else(|| format!("sidecar `{label}`: no stdout pipe for readiness handshake"))?;
-        let mut lines = tokio::io::BufReader::new(stdout).lines();
-        let deadline = tokio::time::sleep(self.config.ready_timeout);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(format!(
-                        "sidecar `{label}`: readiness handshake timed out after {:?}",
-                        self.config.ready_timeout
-                    ));
-                }
-                line = lines.next_line() => {
-                    match line {
-                        Err(e) => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            return Err(format!("sidecar `{label}`: stdout: {e}"));
+        // The pipe's read end must outlive the handshake: dropping it when
+        // READY arrived closed the pipe under a sidecar that logs to stdout
+        // after announcing readiness, and its next write ended the process.
+        // One reader task owns the pipe for the sidecar's whole life: it
+        // looks for the READY line, reports it once, then keeps draining so
+        // later output is discarded, never blocked. It ends at the child's
+        // EOF (kill, exit, or teardown).
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<SocketAddr>, String>>();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let mut ready_tx = Some(ready_tx);
+            let mut socks_addr = None;
+            loop {
+                let line = lines.next_line().await;
+                match line {
+                    Ok(Some(l)) => {
+                        if socks_addr.is_some() {
+                            continue; // past READY: drain and discard
                         }
-                        Ok(None) => {
-                            // EOF before READY: exited early? The exit wait
-                            // is a readiness path too — bound it by the
-                            // remaining budget (a wedged child cannot hang
-                            // spawn past the handshake deadline).
-                            match tokio::select! {
-                                status = child.wait() => Some(status),
-                                _ = &mut deadline => None,
-                            } {
-                                Some(status) => {
-                                    return Err(format!(
-                                        "sidecar `{label}`: exited before readiness (status={status:?})"
-                                    ));
-                                }
-                                None => {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    return Err(format!(
-                                        "sidecar `{label}`: readiness handshake timed out after {:?} (no exit after stdout EOF)",
-                                        self.config.ready_timeout
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(Some(l)) => {
-                            if let Some(addr) = l.strip_prefix(READY_PREFIX) {
-                                match addr.trim().parse::<SocketAddr>() {
-                                    Ok(socks_addr) => {
-                                        // Sidecar must bind loopback; ignore
-                                        // non-loopback announcements.
-                                        if !socks_addr.ip().is_loopback() {
-                                            continue;
-                                        }
-                                        return Ok(RunningSidecar {
-                                            child: Some(child),
-                                            socks_addr,
-                                            restarts_used,
-                                            max_restarts: self.config.max_restarts,
-                                            exe_label: label,
-                                            _stdin: kept_stdin,
-                                        });
-                                    }
-                                    Err(_) => continue, // ignore non-conforming lines
+                        if let Some(addr) = l.strip_prefix(READY_PREFIX) {
+                            // Sidecar must bind loopback; a non-loopback
+                            // announcement is not a readiness.
+                            socks_addr = addr
+                                .trim()
+                                .parse::<SocketAddr>()
+                                .ok()
+                                .filter(|a| a.ip().is_loopback());
+                            if let Some(addr) = socks_addr {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(Some(addr)));
                                 }
                             }
                         }
                     }
+                    // EOF before READY: the caller tells an early exit from
+                    // a timeout.
+                    Ok(None) => break,
+                    Err(e) => {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(e.to_string()));
+                        }
+                        return;
+                    }
                 }
             }
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(None));
+            }
+        });
+        let deadline = tokio::time::sleep(self.config.ready_timeout);
+        tokio::pin!(deadline);
+        tokio::select! {
+            _ = &mut deadline => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err(format!(
+                    "sidecar `{label}`: readiness handshake timed out after {:?}",
+                    self.config.ready_timeout
+                ))
+            }
+            ready = ready_rx => match ready {
+                // The reader task is never aborted and always sends exactly
+                // one verdict, so a dropped sender cannot happen; fail
+                // closed anyway rather than guess a readiness.
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(format!(
+                        "sidecar `{label}`: stdout reader ended before the handshake"
+                    ))
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(format!("sidecar `{label}`: stdout: {e}"))
+                }
+                Ok(Ok(Some(socks_addr))) => Ok(RunningSidecar {
+                    child: Some(child),
+                    socks_addr,
+                    restarts_used,
+                    max_restarts: self.config.max_restarts,
+                    exe_label: label,
+                    _stdin: kept_stdin,
+                }),
+                Ok(Ok(None)) => {
+                    // EOF before READY: exited early? The exit wait is a
+                    // readiness path too — bound it by the remaining budget
+                    // (a wedged child cannot hang spawn past the handshake
+                    // deadline).
+                    match tokio::select! {
+                        status = child.wait() => Some(status),
+                        _ = &mut deadline => None,
+                    } {
+                        Some(status) => Err(format!(
+                            "sidecar `{label}`: exited before readiness (status={status:?})"
+                        )),
+                        None => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Err(format!(
+                                "sidecar `{label}`: readiness handshake timed out after {:?} (no exit after stdout EOF)",
+                                self.config.ready_timeout
+                            ))
+                        }
+                    }
+                }
+            },
         }
     }
 

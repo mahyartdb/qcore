@@ -34,6 +34,7 @@ fn resolve_license(args: &RegisterArgs) -> Result<Option<SecretString>, i32> {
         args.license_key.as_deref(),
         args.license_file.as_deref(),
         args.non_interactive,
+        args.json,
     )
 }
 

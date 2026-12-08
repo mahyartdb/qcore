@@ -504,6 +504,20 @@ fn family_matches(family: &str, addr: SocketAddr) -> bool {
     }
 }
 
+/// Deduplicate the merged candidate list without reordering it.
+/// `cap_candidates` keeps input order, and that order IS the priority:
+/// last-known-good, then warp seeds, then range samples, then discovery
+/// seeds. Sorting to deduplicate (as this once did) ordered by address
+/// instead, so the cap kept the lowest-addressed candidates and could
+/// drop every prioritized seed.
+pub(crate) fn merge_candidates(candidates: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+    candidates
+        .into_iter()
+        .filter(|addr| seen.insert(*addr))
+        .collect()
+}
+
 /// Cap `candidates` at `cap` while keeping both address families
 /// represented. `SocketAddr` orders every V4 before every V6, so a plain
 /// sort+truncate lets a v4-heavy source starve a dual scan's IPv6 half to
@@ -704,8 +718,7 @@ pub async fn run_scan_request(
     let warp = seeds::load_warp_profiles(dirs)?;
     candidates.extend(seeds::candidates_for(&warp, transport, family));
     candidates.extend(discovery_seeds(dirs, transport)?);
-    candidates.sort();
-    candidates.dedup();
+    candidates = merge_candidates(candidates);
     // F4: scan-wide ceiling (reuses the seeded bound) — the scanner truncates
     // again defensively, this keeps the pre-scan sort/dedup bounded too.
     // The family filter runs BEFORE the cap: capping the merged dual list
@@ -1708,5 +1721,32 @@ mod tests {
             "seed candidates are tried in full within the requested family"
         );
         let _ = std::fs::remove_dir_all(&d.config_dir);
+    }
+
+    /// Priority is input order: a warp seed that sorts HIGH by address
+    /// must still survive a cap that most of the list does not fit under.
+    /// The merge used to sort by address to deduplicate, so the cap kept
+    /// the lowest-addressed candidates and dropped the seed.
+    #[test]
+    fn merge_keeps_seed_priority_regardless_of_address_order() {
+        // A seed that sorts AFTER the filler (by address); it was listed
+        // first, so it has priority and must stay first.
+        let seed: SocketAddr = "162.159.200.1:2408".parse().unwrap();
+        let filler: SocketAddr = "10.0.0.1:500".parse().unwrap();
+        let merged = merge_candidates(vec![seed, filler]);
+        assert_eq!(
+            merged.first(),
+            Some(&seed),
+            "deduplication must not reorder: the highest-priority candidate stays first"
+        );
+    }
+
+    /// Dedup removes a repeat and keeps the FIRST occurrence's position.
+    #[test]
+    fn merge_dedups_keeping_first_position() {
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:1".parse().unwrap();
+        let merged = merge_candidates(vec![b, a, b, a]);
+        assert_eq!(merged, vec![b, a], "first occurrence wins, order is kept");
     }
 }

@@ -8,6 +8,7 @@
 //! mode) via a new dependency, which needs supply-chain review — deferred.
 //! This notice is the tracking record.
 
+use crate::emit_prestart_usage_failure;
 use crate::exit;
 use qcore_core::config::secret::SecretString;
 
@@ -17,9 +18,12 @@ pub fn resolve(
     license_key: Option<&str>,
     license_file: Option<&std::path::Path>,
     non_interactive: bool,
+    json: bool,
 ) -> Result<Option<SecretString>, i32> {
     if license_key.is_some() && license_file.is_some() {
-        eprintln!("qcore: --license-key and --license-file conflict (exit 6)");
+        let msg = "--license-key and --license-file conflict";
+        emit_prestart_usage_failure(json, msg);
+        exit::diag_exit(exit::USAGE, msg);
         return Err(exit::USAGE);
     }
     if let Some(k) = license_key {
@@ -30,15 +34,16 @@ pub fn resolve(
     }
     if let Some(path) = license_file {
         let raw = std::fs::read_to_string(path).map_err(|e| {
-            exit::diag_exit(
-                exit::USAGE,
-                &format!("cannot read --license-file `{}`: {e}", path.display()),
-            );
+            let msg = format!("cannot read --license-file `{}`: {e}", path.display());
+            emit_prestart_usage_failure(json, &msg);
+            exit::diag_exit(exit::USAGE, &msg);
             exit::USAGE
         })?;
         let key = raw.trim().to_string();
         if key.is_empty() {
-            eprintln!("qcore: --license-file is empty (exit 6)");
+            let msg = "--license-file is empty";
+            emit_prestart_usage_failure(json, msg);
+            exit::diag_exit(exit::USAGE, msg);
             return Err(exit::USAGE);
         }
         return Ok(Some(SecretString::new(key)));
@@ -75,6 +80,7 @@ mod tests {
             Some("k"),
             Some(&std::env::temp_dir().join("qcore-test-license.toml")),
             false,
+            false,
         );
         assert_eq!(r.unwrap_err(), crate::exit::USAGE);
     }
@@ -85,6 +91,7 @@ mod tests {
             None,
             Some(&std::env::temp_dir().join("qcore-test-missing-license")),
             true,
+            false,
         );
         assert_eq!(r.unwrap_err(), crate::exit::USAGE);
     }
@@ -93,13 +100,13 @@ mod tests {
     fn empty_file_is_usage_error() {
         let path = std::env::temp_dir().join(format!("qcore-license-empty-{}", std::process::id()));
         std::fs::write(&path, "  \n").expect("temp license fixture is writable");
-        let r = resolve(None, Some(&path), true);
+        let r = resolve(None, Some(&path), true, false);
         let _ = std::fs::remove_file(&path);
         assert_eq!(r.unwrap_err(), crate::exit::USAGE);
     }
 
     #[test]
     fn non_interactive_without_input_resolves_none() {
-        assert!(matches!(resolve(None, None, true), Ok(None)));
+        assert!(matches!(resolve(None, None, true, false), Ok(None)));
     }
 }

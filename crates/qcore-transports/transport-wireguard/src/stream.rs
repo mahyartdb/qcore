@@ -625,11 +625,13 @@ pub fn dispatch_with_acks(table: &StreamTable, frame: Vec<u8>) -> Result<Vec<Vec
                     false
                 } else if behind < REORDER_WINDOW {
                     // Recently delivered: a duplicate from a Go-Back-N
-                    // resend. Confirm the position so the sender advances.
-                    if entry.since_ack >= ACK_EVERY {
-                        ack = Some(ack_frame(id, entry.expect));
-                        entry.since_ack = 0;
-                    }
+                    // resend. Always confirm the position, never pace it:
+                    // the duplicate is proof the sender never saw the ACK
+                    // for data already delivered, and nothing else on this
+                    // receiver will ever say so (its pacing counter is
+                    // reset and nothing is buffered). Unanswered, the
+                    // sender resends forever and `flush` never returns.
+                    ack = Some(ack_frame(id, entry.expect));
                     false
                 } else {
                     // Farther than the reorder window in either direction,
@@ -762,6 +764,14 @@ pub async fn open_stream(
     dst: SocketAddr,
     send: SendFrame,
 ) -> Result<WgTcpStream, String> {
+    // Same bound as inbound OPENs: an unbounded outbound burst is the
+    // same memory hole through the local API. Decided BEFORE anything
+    // goes on the wire: an OPEN already sent makes the peer open a lane
+    // for an id that then gets no stream and no FIN, a dead lane in the
+    // peer's table until its own cap silently drops OPENs.
+    if table.inner.lock().unwrap().streams.len() >= MAX_STREAMS {
+        return Err("too many concurrent streams".to_string());
+    }
     let id = fresh_id(table);
     let dst_s = dst.to_string();
     let mut frame = Vec::with_capacity(5 + 1 + dst_s.len());
@@ -780,11 +790,6 @@ pub async fn open_stream(
     let progress = Arc::new(tokio::sync::Notify::new());
     {
         let mut t = table.inner.lock().unwrap();
-        // Same bound as inbound OPENs: an unbounded outbound burst is the
-        // same memory hole through the local API.
-        if t.streams.len() >= MAX_STREAMS {
-            return Err("too many concurrent streams".to_string());
-        }
         t.streams.insert(
             id,
             StreamEntry {
@@ -799,9 +804,11 @@ pub async fn open_stream(
     }
     // Retransmit timer. Holds only a Weak to the stream's liveness token, so
     // it ends on its own when the stream drops (no detached task per
-    // closed stream). It sleeps until `progress` is notified (a write made
-    // the window non-empty) or the retransmit deadline passes — an idle
-    // stream costs no wakeups at all.
+    // closed stream): the stream's Drop notifies `progress`, and the
+    // liveness check runs before each park so a drop that lands between
+    // the window draining and the park is still observed. It sleeps until
+    // `progress` is notified (a write made the window non-empty) or the
+    // retransmit deadline passes — an idle stream costs no wakeups at all.
     let alive = Arc::new(());
     {
         let alive = Arc::downgrade(&alive);
@@ -810,6 +817,9 @@ pub async fn open_stream(
         let send = send.clone();
         tokio::spawn(async move {
             loop {
+                if alive.upgrade().is_none() {
+                    return;
+                }
                 progress.notified().await;
                 // Track this window until it drains.
                 loop {
@@ -978,6 +988,10 @@ impl Drop for WgTcpStream {
             Err(_) => {}
         }
         self.table.inner.lock().unwrap().streams.remove(&self.id);
+        // Wake the retransmit timer so it observes the liveness token
+        // dropping: it parks here while its window is empty, which is
+        // every stream's idle state, and would otherwise never exit.
+        self.progress.notify_one();
     }
 }
 
@@ -1204,6 +1218,8 @@ mod tests {
         hold_acks: AtomicBool,
         held_acks: Mutex<Vec<Vec<u8>>>,
         sent: Mutex<Vec<(u8, u32)>>,
+        /// ACKs still to lose on this link (a lossy reverse path).
+        drop_acks: AtomicU64,
     }
 
     impl Link {
@@ -1217,6 +1233,7 @@ mod tests {
                 hold_acks: AtomicBool::new(false),
                 held_acks: Mutex::new(Vec::new()),
                 sent: Mutex::new(Vec::new()),
+                drop_acks: AtomicU64::new(0),
             });
             let b_side = Arc::new(Link {
                 peer: Mutex::new(a),
@@ -1225,6 +1242,7 @@ mod tests {
                 hold_acks: AtomicBool::new(false),
                 held_acks: Mutex::new(Vec::new()),
                 sent: Mutex::new(Vec::new()),
+                drop_acks: AtomicU64::new(0),
             });
             *a_side.back.lock().unwrap() = Some(b_side.clone());
             (a_side, b_side)
@@ -1246,6 +1264,14 @@ mod tests {
                 },
             );
             self.sent.lock().unwrap().push((kind, seq));
+            if kind == ACK
+                && self
+                    .drop_acks
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Ok(()); // the carrier loses this ACK
+            }
             if kind == DATA && self.drop_data.lock().unwrap().remove(&seq) {
                 return Ok(()); // the carrier loses this frame
             }
@@ -1285,6 +1311,86 @@ mod tests {
             },
         );
         rx
+    }
+
+    /// Dropping a stream must end its retransmit timer. The timer parks on
+    /// `progress.notified()` whenever its window is empty — the idle state
+    /// of every stream — and only checks its liveness `Weak` after a wake,
+    /// so a drop that never notifies strands the task. It holds a strong
+    /// `SendFrame`, which is the hop's egress: one leaked task per closed
+    /// connection, each pinning the hop.
+    #[tokio::test]
+    async fn dropping_a_stream_ends_its_retransmit_timer() {
+        let sender = Arc::new(StreamTable::new());
+        let receiver = Arc::new(StreamTable::new_with_side(StreamSide::Responder));
+        let (to_peer, _from_peer) = Link::pair(sender.clone(), receiver.clone());
+        let send: SendFrame = to_peer.clone();
+        let stream = open_stream(&sender, "127.0.0.1:1".parse().unwrap(), send.clone())
+            .await
+            .expect("opens");
+        drop(send);
+        // `Link::pair` joins its two links with `back` pointers into a
+        // cycle, so `to_peer` never drops here; that is the harness, not
+        // the leak. The leak signal is the strong ref the timer task adds
+        // on top of the test's own binding, the cycle's `back` pointer and
+        // the live stream's sender: it must go once the stream is gone.
+        let baseline = 2;
+        assert_eq!(
+            Arc::strong_count(&to_peer),
+            baseline + 2,
+            "the live stream and its timer task each hold the egress sender"
+        );
+        drop(stream);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&to_peer) > baseline && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&to_peer),
+            baseline,
+            "the timer task must exit with its stream and release the egress sender"
+        );
+    }
+
+    /// A lost trailing ACK must not park the sender's window. After the
+    /// last in-order frame the receiver has reported everything
+    /// (`since_ack == 0`, nothing buffered), so neither its pacing counter
+    /// nor the periodic repeat has anything to say; only the sender's
+    /// retransmissions arrive. Each is a duplicate (`behind` the cursor),
+    /// and a duplicate must always be answered — otherwise the sender
+    /// resends forever and `flush`/`shutdown` never return.
+    #[tokio::test]
+    async fn lost_trailing_ack_does_not_park_the_send_window() {
+        let sender = Arc::new(StreamTable::new());
+        let receiver = Arc::new(StreamTable::new_with_side(StreamSide::Responder));
+        let (to_peer, from_peer) = Link::pair(sender.clone(), receiver.clone());
+        use tokio::io::AsyncWriteExt;
+        let mut stream = open_stream(
+            &sender,
+            "127.0.0.1:1".parse().unwrap(),
+            to_peer.clone() as SendFrame,
+        )
+        .await
+        .expect("opens");
+        let _lane = open_inbound(&receiver, stream.id);
+        // The receiver ACKs the final in-order frame the moment it arrives
+        // (it is "caught up"), so the loss has to be armed before that
+        // frame is written. Afterwards the receiver owes nothing: its
+        // pacing counter is reset and nothing is buffered, so only a reply
+        // to a retransmitted duplicate can ever confirm the position.
+        for i in 0..2u8 {
+            stream.write_all(&[i; 4]).await.expect("write completes");
+        }
+        from_peer.drop_acks.store(1, Ordering::Relaxed);
+        stream.write_all(&[2; 4]).await.expect("write completes");
+
+        let flushed = tokio::time::timeout(Duration::from_secs(3), stream.flush()).await;
+        assert!(
+            flushed.is_ok(),
+            "a duplicate must be answered so the sender's window drains"
+        );
+        let base = stream.state.lock().unwrap().base;
+        assert_eq!(base, 3, "every frame is acknowledged");
     }
 
     /// Flow control: a writer that outruns its ACKs parks once
@@ -1587,6 +1693,62 @@ mod tests {
             MAX_STREAMS,
             "table stays bounded"
         );
+    }
+
+    /// The OUTBOUND side of the same cap must decide before anything goes
+    /// on the wire. It checked the table after sending OPEN, so a full
+    /// local table still told the peer to open a lane for an id that then
+    /// got no stream and no FIN: the peer's table leaked a dead lane per
+    /// attempt until its own cap silently dropped OPENs.
+    #[tokio::test]
+    async fn full_table_opens_no_stream_and_sends_no_open() {
+        let table = Arc::new(StreamTable::new());
+        // The default table allocates the odd id space, so inbound OPENs
+        // (the peer's space) must be even to be accepted.
+        for i in 0..MAX_STREAMS as u32 {
+            dispatch(&table, open_frame(i * 2)).expect("fills the table");
+        }
+        assert_eq!(table.inner.lock().unwrap().streams.len(), MAX_STREAMS);
+        let sender = Arc::new(RecordingSender::default());
+        let opened = open_stream(
+            &table,
+            "127.0.0.1:1".parse().unwrap(),
+            sender.clone() as SendFrame,
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "a full table refuses a new outbound stream"
+        );
+        if let Ok(stream) = opened {
+            drop(stream);
+        }
+        assert!(
+            sender.frames.lock().unwrap().is_empty(),
+            "a refused open must not announce a stream to the peer: {:?}",
+            sender.frames.lock().unwrap()
+        );
+    }
+
+    /// Frame sender that records what went on the wire.
+    #[derive(Default)]
+    struct RecordingSender {
+        frames: std::sync::Mutex<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl FrameSender for RecordingSender {
+        async fn send_frame(&self, frame: Vec<u8>) -> Result<(), HopError> {
+            self.frames.lock().unwrap().push(frame[0]);
+            Ok(())
+        }
+        fn try_send_frame(&self, frame: Vec<u8>) -> Result<(), HopError> {
+            self.frames.lock().unwrap().push(frame[0]);
+            Ok(())
+        }
+        fn congestion_waiter(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            Box::pin(async {})
+        }
     }
 
     #[test]

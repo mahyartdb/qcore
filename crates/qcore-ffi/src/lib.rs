@@ -129,8 +129,26 @@ fn fail_report(err_out: *mut *mut QcoreError, r: &qcore_transport_api::FailureRe
     fail(err_out, code, message)
 }
 
+/// Run one ABI entry point so a Rust panic never crosses the `extern "C"`
+/// boundary. A panic reports code -1 and nothing else: the free functions
+/// have no error out-param to say more through.
 fn unwind_guard<F: FnOnce() -> c_int + std::panic::UnwindSafe>(f: F) -> c_int {
     std::panic::catch_unwind(f).unwrap_or(-1)
+}
+
+/// [`unwind_guard`] for an entry point that takes an error out-param: a
+/// panic still reports -1, and also leaves an error record, so the caller
+/// never gets a code with no message (the module's own rule for every
+/// other failure).
+fn unwind_guard_reporting<F: FnOnce() -> c_int + std::panic::UnwindSafe>(
+    err_out: *mut *mut QcoreError,
+    f: F,
+) -> c_int {
+    let code = unwind_guard(f);
+    if code == -1 {
+        return fail(err_out, -1, "internal error (panic suppressed)".to_string());
+    }
+    code
 }
 
 static LIVE_HANDLES: std::sync::OnceLock<std::sync::Mutex<FfiRegistry>> =
@@ -314,7 +332,7 @@ pub unsafe extern "C" fn qcore_engine_new(
     out: *mut *mut QcoreEngine,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         if out.is_null() {
             return fail(err_out, 6, "null out-param".to_string());
         }
@@ -457,7 +475,7 @@ pub unsafe extern "C" fn qcore_engine_start(
     out_session_id: *mut *mut c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         // Out-param first: a null out is a usage error and must be rejected
         // before the tunnel starts, or the call would leave a live session
         // no caller can address.
@@ -496,7 +514,7 @@ pub unsafe extern "C" fn qcore_engine_status_json(
     out_json: *mut *mut c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         let engine = match check_handle(handle, err_out) {
             Err(code) => return code,
             Ok(engine) => engine,
@@ -528,7 +546,7 @@ pub unsafe extern "C" fn qcore_engine_stop(
     session_id: *const c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         let e = match check_handle(handle, err_out) {
             Err(code) => return code,
             Ok(e) => e,
@@ -569,7 +587,7 @@ pub unsafe extern "C" fn qcore_scan(
     out_json: *mut *mut c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         if let Err(code) = check_handle(handle, err_out) {
             return code;
         }
@@ -586,6 +604,25 @@ pub unsafe extern "C" fn qcore_scan(
             Err(code) => return code,
             Ok(e) => e,
         };
+        // Same two gates as the CLI's `scan`: a typo in the transport must
+        // be a usage error naming the valid kinds, never a scan verdict —
+        // an unknown kind falls into the unverified tier and comes back
+        // "nothing reachable" (or a stale last-known-good endpoint).
+        if transport != "warp" && !qcore_transports::linked_kinds().contains(&transport.as_str()) {
+            let mut kinds = qcore_transports::linked_kinds();
+            kinds.sort_unstable();
+            return fail(
+                err_out,
+                6,
+                format!(
+                    "unknown transport `{transport}` (valid: {} or `warp` for wireguard)",
+                    kinds.join(", ")
+                ),
+            );
+        }
+        if !["ipv4", "ipv6", "dual"].contains(&family.as_str()) {
+            return fail(err_out, 6, "family must be ipv4|ipv6|dual".to_string());
+        }
         let dirs = e.engine.config_dirs();
         let profile = match qcore_core::scan::load_profile(&dirs, &profile_name) {
             Err(msg) => return fail(err_out, 6, msg),
@@ -626,7 +663,7 @@ pub unsafe extern "C" fn qcore_import_config(
     out_json: *mut *mut c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         // Out-param first: storing the import (record + secrets) before
         // rejecting a null out would leave an unrecoverable import no
         // caller can name.
@@ -644,7 +681,10 @@ pub unsafe extern "C" fn qcore_import_config(
         };
         let imp = match qcore_core::config::import::ConfigImport::parse(std::path::Path::new(&path))
         {
-            Err(msg) => return fail(err_out, 5, msg),
+            // `parse` fails only on IO: a missing or unreadable file is a
+            // usage error, not a content rejection (contracts/cli.md §2
+            // row 5, same split as the CLI).
+            Err(msg) => return fail(err_out, 6, format!("cannot read {path}: {msg}")),
             Ok(imp) => imp,
         };
         if imp.verdict != qcore_core::config::import::ImportVerdict::Accepted {
@@ -680,7 +720,7 @@ pub unsafe extern "C" fn qcore_export_config(
     out_text: *mut *mut c_char,
     err_out: *mut *mut QcoreError,
 ) -> c_int {
-    unwind_guard(|| {
+    unwind_guard_reporting(err_out, || {
         if let Err(code) = check_handle(handle, err_out) {
             return code;
         }
@@ -695,7 +735,17 @@ pub unsafe extern "C" fn qcore_export_config(
         };
         let dirs = e.engine.config_dirs();
         let (stored, secrets) = match qcore_core::config::import::load_import(&dirs, &import_ref) {
-            Err(msg) => return fail(err_out, 5, msg.to_string()),
+            Err(e) => {
+                // Same split as the CLI: a ref that names nothing or is
+                // malformed is usage; corrupt stored content or an
+                // unavailable secret is a rejection.
+                use qcore_core::config::import::ImportLoadError;
+                let code = match e {
+                    ImportLoadError::UnknownRef(_) | ImportLoadError::InvalidRef(_) => 6,
+                    ImportLoadError::Corrupt(_) | ImportLoadError::SecretUnavailable(_) => 5,
+                };
+                return fail(err_out, code, e.to_string());
+            }
             Ok(v) => v,
         };
         let imp = qcore_core::config::export::from_stored(
@@ -807,6 +857,38 @@ pub mod jni;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic inside an entry point is reported as -1, and must also leave
+    /// an error record: the ABI's own rule is that a code never arrives
+    /// with no message. The record used to be skipped on the panic path,
+    /// so a caller reading `err` after -1 got null.
+    #[test]
+    fn a_panicking_entry_point_still_reports_an_error_record() {
+        let mut err: *mut QcoreError = std::ptr::null_mut();
+        let code = unwind_guard_reporting(
+            &mut err as *mut _,
+            std::panic::AssertUnwindSafe(|| {
+                panic!("entry point invariant probe");
+            }),
+        );
+        assert_eq!(code, -1, "a panic is code -1");
+        assert!(
+            !err.is_null(),
+            "a -1 from a panic must carry an error record"
+        );
+        let record_code = unsafe { (*err).code };
+        let msg = unsafe { CStr::from_ptr((*err).message) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(record_code, -1, "the record's code matches the return");
+        assert!(!msg.is_empty(), "the record names the failure");
+        assert!(
+            !msg.contains("invariant probe"),
+            "the panic payload (which may carry authored input) is not echoed: {msg}"
+        );
+        assert_eq!(unsafe { qcore_error_free(err) }, 0);
+    }
 
     #[test]
     fn fail_report_masks_secret_like_cause() {

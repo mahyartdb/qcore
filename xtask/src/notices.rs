@@ -214,6 +214,12 @@ fn load_metadata() -> Result<serde_json_lite::Value, String> {
         .map_err(|e| format!("parse cargo metadata: {e}"))
 }
 
+fn is_stale(committed: &str, doc: &str) -> bool {
+    // Git may check the file out with CRLF (core.autocrlf=true), so the
+    // comparison is on normalized text, not raw bytes.
+    committed.replace("\r\n", "\n") != doc
+}
+
 pub fn run(args: Vec<String>) -> super::anyhow::Result<()> {
     let check = check_mode(&args).map_err(super::anyhow::Error::msg)?;
     let doc = build_document(&load_metadata().map_err(super::anyhow::Error::msg)?)
@@ -224,7 +230,7 @@ pub fn run(args: Vec<String>) -> super::anyhow::Result<()> {
                 "notices --check: {NOTICES_PATH} missing/unreadable ({e}); regenerate with `cargo xtask notices` and commit"
             ))
         })?;
-        if committed != doc {
+        if is_stale(&committed, &doc) {
             return Err(super::anyhow::Error::msg(format!(
                 "notices --check: {NOTICES_PATH} is stale; regenerate with `cargo xtask notices` and commit"
             )));
@@ -496,6 +502,18 @@ mod tests {
             "{doc}"
         );
         assert!(doc.contains("LICENSE.md"), "{doc}");
+    }
+
+    #[test]
+    fn crlf_checkout_is_not_stale() {
+        assert!(
+            is_stale("a\r\nb\r\n", "a\nc\n"),
+            "a real drift is still stale"
+        );
+        assert!(
+            !is_stale("a\r\nb\r\n", "a\nb\n"),
+            "line endings alone are not drift"
+        );
     }
 
     #[test]

@@ -24,7 +24,8 @@ fn read(name: &str) -> Result<String, String> {
 /// multi-line declarations parse; matches any return type (`uint32_t` /
 /// `int32_t` today, `void` / pointers tomorrow) so a new spelling is
 /// visible to the drift check instead of silently invisible to it.
-fn header_symbols(h: &str) -> Vec<String> {
+/// `qcore_*` function declarations in the generated header.
+pub(crate) fn header_symbols(h: &str) -> Vec<String> {
     // Strip block and line comments first: doc text names symbols in prose
     // (`qcore_engine_new / qcore_engine_free`) that must not parse as
     // declarations.

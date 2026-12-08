@@ -96,7 +96,8 @@ async fn wireguard_ipv6() {
 #[tokio::test]
 async fn wireguard_streaming_bulk_does_not_stall() {
     use qcore_core::session::net::FamilyPolicy;
-    use qcore_core::session::proxy::{serve_socks, PeerPolicy};
+    use qcore_core::session::proxy::{serve_socks, PeerPolicy, RelayCounters};
+    use std::sync::Arc;
 
     const PAYLOAD: usize = 8 * 1024 * 1024;
     const CHUNK: usize = 64 * 1024;
@@ -132,6 +133,7 @@ async fn wireguard_streaming_bulk_does_not_stall() {
         hop.dialer(),
         FamilyPolicy::default(),
         PeerPolicy::default(),
+        Arc::new(RelayCounters::default()),
     ));
 
     let mut client = tokio::net::TcpStream::connect(proxy_addr)

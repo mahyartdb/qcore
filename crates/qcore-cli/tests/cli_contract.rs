@@ -456,6 +456,228 @@ fn timeout_outside_1_to_86400_is_usage() {
     assert_eq!(exit_code(&out), 2, "86400 passes the globals gate");
 }
 
+/// `preflight` validates the same chain `connect` would bring up, so it
+/// must apply the same depth limit: the global `--max-depth` and the chain
+/// file's own `max_depth`. It used to hardcode the default of 3, so a
+/// chain `connect` accepts was rejected by `preflight` (and a verdict that
+/// depends on which command you asked is not a verdict).
+#[test]
+fn preflight_honors_the_depth_limit_connect_uses() {
+    let (cfg, prof) = temp_dirs("preflight-depth");
+    let four = "mock,mock,mock,mock";
+
+    // Default depth (3): both commands reject a 4-hop chain with the same
+    // depth verdict. (`preflight` takes no `--no-scan`; `connect` needs it
+    // to stay off the network.)
+    let out = qcore(&[
+        "preflight",
+        "--chain",
+        four,
+        "--config",
+        cfg.to_str().unwrap(),
+        "--profile-dir",
+        prof.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&out), 2, "preflight: depth 4 over the default 3");
+    assert!(
+        stderr(&out).contains("exceeds max depth 3"),
+        "preflight names the depth verdict: {}",
+        stderr(&out)
+    );
+    let out = qcore(&[
+        "connect",
+        "--chain",
+        four,
+        "--no-scan",
+        "--non-interactive",
+        "--config",
+        cfg.to_str().unwrap(),
+        "--profile-dir",
+        prof.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&out), 2, "connect: depth 4 over the default 3");
+    assert!(
+        stderr(&out).contains("exceeds max depth 3"),
+        "connect names the depth verdict: {}",
+        stderr(&out)
+    );
+
+    // A raised limit admits the chain in both commands: neither reports
+    // the depth verdict. (`preflight` opens no sockets, so it succeeds; a
+    // real `connect` of mock hops has no peer and is not run to
+    // completion here.)
+    let out = qcore(&[
+        "preflight",
+        "--chain",
+        four,
+        "--max-depth",
+        "5",
+        "--json",
+        "--config",
+        cfg.to_str().unwrap(),
+        "--profile-dir",
+        prof.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "preflight: --max-depth 5 admits a 4-hop chain: {}",
+        stderr(&out)
+    );
+    let doc = one_json_doc(&out);
+    assert_eq!(doc["ok"], true, "accepted document: {doc}");
+    assert_eq!(doc["depth"], 4, "the depth reported is the chain's: {doc}");
+}
+
+/// A usage failure the command can detect before any hop starts is still a
+/// failure `--json` must answer with exactly one document on stdout
+/// (contracts/cli.md §1): the global bounds gate and the license-input
+/// conflict printed a bare stderr line and nothing on stdout.
+#[test]
+fn json_usage_failures_emit_one_document_before_any_hop() {
+    let (cfg, prof) = temp_dirs("json-usage-docs");
+    let dirs = [
+        "--config",
+        cfg.to_str().unwrap(),
+        "--profile-dir",
+        prof.to_str().unwrap(),
+    ];
+
+    // Global `--timeout` bounds (rejected before the command runs).
+    let mut args = vec![
+        "--json",
+        "connect",
+        "--chain",
+        "mock",
+        "--no-scan",
+        "--timeout",
+        "0",
+    ];
+    args.extend_from_slice(&dirs);
+    let out = qcore(&args);
+    assert_eq!(exit_code(&out), 6, "timeout 0 is usage");
+    let doc = one_json_doc(&out);
+    assert_eq!(doc["ok"], false, "failure document: {doc}");
+    assert!(
+        doc["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("--timeout 0")),
+        "the cause names the flag: {doc}"
+    );
+    assert!(
+        stderr(&out).contains("(exit 6)"),
+        "stderr diagnostic keeps the suffix: {:?}",
+        stderr(&out)
+    );
+
+    // Global `--max-depth` bounds.
+    let mut args = vec!["--json", "connect", "--chain", "mock", "--max-depth", "9"];
+    args.extend_from_slice(&dirs);
+    let out = qcore(&args);
+    assert_eq!(exit_code(&out), 6, "max-depth 9 is usage");
+    let doc = one_json_doc(&out);
+    assert!(
+        doc["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("--max-depth 9")),
+        "the cause names the flag: {doc}"
+    );
+
+    // Register: both license inputs given.
+    let mut args = vec![
+        "--json",
+        "register",
+        "--license-key",
+        "k",
+        "--license-file",
+        "f",
+    ];
+    args.extend_from_slice(&dirs);
+    let out = qcore(&args);
+    assert_eq!(exit_code(&out), 6, "conflicting license inputs are usage");
+    let doc = one_json_doc(&out);
+    assert_eq!(doc["ok"], false, "failure document: {doc}");
+    assert!(
+        doc["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("--license-key and --license-file conflict")),
+        "the cause names the conflict: {doc}"
+    );
+
+    // Renew: an unknown --hop value. (An empty --license-file goes through
+    // the same `license::resolve` branch asserted for register above; renew
+    // only reaches it with a stored identity, which needs a provider, so it
+    // is not exercised end to end here.)
+    let mut args = vec!["--json", "renew", "--hop", "sideways"];
+    args.extend_from_slice(&dirs);
+    let out = qcore(&args);
+    assert_eq!(exit_code(&out), 6, "an unknown --hop is usage");
+    let doc = one_json_doc(&out);
+    assert!(
+        doc["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("--hop must be outer|inner|both")),
+        "the cause names the valid values: {doc}"
+    );
+}
+
+/// `preflight --json` answers its own input errors with one document too:
+/// `connect --json` does for the identical chain-source conflicts.
+#[test]
+fn preflight_json_emits_one_failure_document_on_input_errors() {
+    let (cfg, prof) = temp_dirs("preflight-json-input");
+    let out = qcore(&[
+        "preflight",
+        "--chain",
+        "mock",
+        "--chain-file",
+        "chain.toml",
+        "--json",
+        "--config",
+        cfg.to_str().unwrap(),
+        "--profile-dir",
+        prof.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&out), 6, "chain-source conflicts are usage");
+    let doc = one_json_doc(&out);
+    assert_eq!(doc["ok"], false, "failure document: {doc}");
+    assert!(
+        doc["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("--chain and --chain-file conflict")),
+        "the reason names the conflict: {doc}"
+    );
+
+    // A taken --bind port is a pre-start usage failure as well; so is a
+    // taken --http-proxy port (the sibling listener, same semantics).
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to occupy");
+    let addr = taken.local_addr().unwrap().to_string();
+    for flag in ["--bind", "--http-proxy"] {
+        let out = qcore(&[
+            "connect",
+            "--chain",
+            "mock",
+            flag,
+            &addr,
+            "--no-scan",
+            "--non-interactive",
+            "--json",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--profile-dir",
+            prof.to_str().unwrap(),
+        ]);
+        assert_eq!(exit_code(&out), 6, "a taken {flag} port is usage");
+        let doc = one_json_doc(&out);
+        assert!(
+            doc["cause"]
+                .as_str()
+                .is_some_and(|c| c.contains(flag) && c.contains("unavailable")),
+            "the cause names the unavailable {flag} port: {doc}"
+        );
+    }
+}
+
 #[test]
 fn connect_json_emits_one_failure_document_on_chain_source_errors() {
     let (cfg, prof) = temp_dirs("connect-json-resolve");

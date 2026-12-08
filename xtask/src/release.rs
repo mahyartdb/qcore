@@ -331,10 +331,10 @@ fn sha256_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, b) in chunk.chunks_exact(4).enumerate().take(16) {
-            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate().take(16) {
+            w[i] = u32::from_be_bytes(*b);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -521,6 +521,18 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
         .collect();
     v.sort_by_key(|e| e.file_name());
     Ok(v)
+}
+
+/// Paths of the files staged for one target, for the checksum list. An
+/// unreadable stage directory is an error: silently listing nothing
+/// shipped a SHA256SUMS that covered only the archive and the SBOM while
+/// reporting success.
+fn staged_files(stage: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(std::fs::read_dir(stage)
+        .map_err(|e| format!("read {}: {e}", stage.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .collect())
 }
 
 /// CycloneDX SBOM from FULL `cargo metadata` (with dependencies): the
@@ -826,11 +838,7 @@ pub fn package(args: Vec<String>) -> super::anyhow::Result<()> {
     // SHA256SUMS over the archive + staged files + SBOM: the checksums now
     // cover the real deliverable, not just the header stamp.
     let mut files = vec![archive_path.clone(), sbom];
-    if let Ok(entries) = std::fs::read_dir(&stage) {
-        for e in entries.flatten() {
-            files.push(e.path());
-        }
-    }
+    files.extend(staged_files(&stage).map_err(fail)?);
     files.sort();
     files.dedup();
     let mut sums = String::new();
@@ -1333,7 +1341,7 @@ mod serde_json_lite {
 mod tests {
     use super::{
         archive_fmt_for, backend_pins_match, cache_key_version, contract_targets, expected_machine,
-        install_version, machine_of, matrix_rows_in, sha256_hex, stage_and_archive,
+        install_version, machine_of, matrix_rows_in, sha256_hex, stage_and_archive, staged_files,
         workflow_backend_pins_match, ArchiveFmt, Machine, ELF_EM_AARCH64, ELF_EM_ARM,
         ELF_EM_X86_64, PE_AMD64, PE_I386,
     };
@@ -1344,6 +1352,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    /// The checksum list must cover every staged file, and an unreadable
+    /// stage directory must fail the package step. Listing nothing on a
+    /// read failure shipped a SHA256SUMS covering only the archive and the
+    /// SBOM while printing success.
+    #[test]
+    fn staged_files_lists_the_stage_and_fails_closed_when_unreadable() {
+        let base = tmp_base("staged-files");
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("qcore.h"), b"header").unwrap();
+        std::fs::write(stage.join("abi-version.txt"), b"1").unwrap();
+        let mut listed = staged_files(&stage).expect("a readable stage lists its files");
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![stage.join("abi-version.txt"), stage.join("qcore.h")],
+            "every staged file joins the checksum list"
+        );
+
+        let err = staged_files(&base.join("no-such-stage"))
+            .expect_err("an unreadable stage directory must be an error");
+        assert!(
+            err.contains("no-such-stage"),
+            "the error names the stage directory: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

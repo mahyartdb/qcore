@@ -77,8 +77,8 @@ pub struct Engine {
     events: tokio::sync::broadcast::Sender<HopEvent>,
     live: crate::session::watchdog::LiveMap,
     /// Per-session relay byte aggregate (counter plumbing, S3.1): the Arc
-    /// the proxy serve path increments (attached via
-    /// `proxy::attach_relay_counters` at start), filed by session id so
+    /// the proxy serve path increments. The session handle owns it
+    /// (`SessionHandle::relay_counters`); a clone is filed by session id so
     /// `session_report` surfaces bytes_in/bytes_out for THIS session.
     /// Arc-shared so the watchdog's give-up path can forget the entry through
     /// the handle's cleanup hook (it removes the live entry itself).
@@ -290,10 +290,10 @@ impl Engine {
             self.events.clone(),
         );
         handle.wire_exit(started, exit_dialer, resolver);
-        // Counter plumbing (S3.1): attach the session's relay-byte
-        // aggregate — the CLI proxy serve path increments it, and
-        // `session_report` reads this same Arc by session id.
-        let relay_counters = crate::session::proxy::attach_relay_counters();
+        // Counter plumbing (S3.1): the session's own relay byte aggregate —
+        // the CLI proxy serve path increments it (via `handle.relay_counters()`),
+        // and `session_report` reads this same Arc by session id.
+        let relay_counters = handle.relay_counters();
         self.relay_counters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1253,10 +1253,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_report_surfaces_bytes_after_relay_traffic() {
-        // Engine::start's attach step (mirrored): the serve path increments
-        // the CURRENT aggregate, the engine files the same Arc by id.
+        // Engine::start's attach step (mirrored): the serve path counts into
+        // the session's own aggregate, and the engine files that same Arc
+        // by id.
         let engine = test_engine();
-        let counters = crate::session::proxy::attach_relay_counters();
+        let counters = Arc::new(crate::session::proxy::RelayCounters::default());
         engine
             .relay_counters
             .lock()
@@ -1744,7 +1745,7 @@ mod tests {
         // session id nobody can address.
         let engine = test_engine();
         let attach = |id: &str| {
-            let counters = crate::session::proxy::attach_relay_counters();
+            let counters = Arc::new(crate::session::proxy::RelayCounters::default());
             engine
                 .relay_counters
                 .lock()

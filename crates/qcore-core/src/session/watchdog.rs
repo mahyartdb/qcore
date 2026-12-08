@@ -29,8 +29,7 @@
 //! future: factory builds release their own partial resources by contract
 //! (`HopFactory::build` cancellation safety), and hops already started are
 //! published to the handle's pending-rebuild slot (`bring_up_tracked`) so
-//! `stop_all` still calls their `stop()` — dropping a future cannot, and
-//! `StartedHop::drop` only aborts watchers.
+//! `stop_all` still calls their `stop()` — dropping a future cannot.
 //!
 //! Stale events: `HopEvent` names a hop only by id, and a rebuild reuses the
 //! id. `run_watchdog` drains failures already queued for the segment it is
@@ -310,8 +309,14 @@ impl Watchdog {
         // authored (a later attempt falls back naturally if the ring
         // endpoint is the one that died — it is re-verified only by
         // bring-up itself).
-        let mut hops: Vec<crate::config::HopSpec> = entry.chain.hops.clone();
-        let failed = &mut hops[failed_idx];
+        //
+        // Only the failed segment is rebuilt: hops `0..failed_idx` are the
+        // kept prefix and still live, dialing each other through their own
+        // exits. Passing the whole spec list re-bring-up the prefix too —
+        // through the kept hop's own dialer, a tunnel nested inside itself
+        // — and the Rebuilt arm then installed kept ++ full chain.
+        let mut hops: Vec<crate::config::HopSpec> = entry.chain.hops[failed_idx..].to_vec();
+        let failed = &mut hops[0];
         *failed = with_ring_endpoint(&self.cfg.dirs, failed);
 
         let carrier: Arc<dyn qcore_transport_api::Dialer> = match kept.last() {
@@ -536,11 +541,33 @@ fn fail_record(dirs: &ProfileDirs, report: &FailureReport, reconnects: u32) {
 /// CURRENT map entry, preserving the active-profile fields the CLI set at
 /// start. `None` slot (embedders) is a no-op — their status reads the map.
 /// `pub(crate)` for the report-surface test.
+///
+/// The slot has other writers (the CLI's relay-counter refresh); the whole
+/// read-modify-write runs under one write guard so no update can land
+/// between the read and the write, and every field this publisher does not
+/// own is carried over from the document already in the slot.
 pub(crate) async fn publish_report(
     live: &LiveMap,
     session_id: &str,
     degraded: bool,
     reconnects: u32,
+) {
+    publish_report_with(live, session_id, |fresh, _| {
+        if degraded {
+            fresh.session_state = Some("degraded".to_string());
+            fresh.reconnects = Some(reconnects);
+        }
+    })
+    .await
+}
+
+/// [`publish_report`] with an extra edit applied to the fresh document
+/// (the terminal path adds the failure). `fresh` starts as the current
+/// hops; `old` is the document already in the slot.
+async fn publish_report_with(
+    live: &LiveMap,
+    session_id: &str,
+    edit: impl FnOnce(&mut ConnectionReport, &ConnectionReport),
 ) {
     let Some(entry) = lock_entry(live, session_id) else {
         return;
@@ -548,17 +575,17 @@ pub(crate) async fn publish_report(
     let Some(slot) = entry.live_report_slot() else {
         return;
     };
-    let mut fresh = ConnectionReport::new(entry.hop_reports(), entry.exit_hop_id.clone());
-    {
-        let old = slot.read().await;
-        fresh.active_scan_profile = old.active_scan_profile.clone();
-        fresh.active_obfuscation = old.active_obfuscation.clone();
-    }
-    if degraded {
-        fresh.session_state = Some("degraded".to_string());
-        fresh.reconnects = Some(reconnects);
-    }
-    *slot.write().await = fresh;
+    let hops = entry.hop_reports();
+    // One write guard for the whole read-modify-write: no other writer can
+    // land between the read below and the final store.
+    let mut slot = slot.write().await;
+    let mut fresh = ConnectionReport::new(hops, entry.exit_hop_id.clone());
+    fresh.active_scan_profile = slot.active_scan_profile.clone();
+    fresh.active_obfuscation = slot.active_obfuscation.clone();
+    fresh.bytes_in = slot.bytes_in;
+    fresh.bytes_out = slot.bytes_out;
+    edit(&mut fresh, &slot);
+    *slot = fresh;
 }
 
 /// Swap a rebuilt chain into a live entry as ONE operation (S1.6): the
@@ -579,9 +606,7 @@ fn swap_rebuilt_exit(
         .hop
         .dialer();
     // Same shared vec (Arc): the write through the map entry's handle
-    // reaches every holder. Ownership of the segment MOVES here — passing a
-    // slice and cloning it would leave the caller holding `StartedHop`s
-    // whose `Drop` aborts the installed hops' keepalive/forwarders.
+    // reaches every holder. Ownership of the segment MOVES here.
     //
     // Clear the unwound set and install the rebuilt vec under ONE started
     // write guard: `stop_all` snapshots both under the read side, so it sees
@@ -696,11 +721,10 @@ pub fn spawn(
     // poll would otherwise race a same-moment hop failure).
     let rx = handle.events.subscribe();
     // The task body is an `async fn`, not an inline `async move` block: the
-    // edition-2021 per-field capture dissection of async blocks would leave
-    // `handle` (and its `started` vec — carrying the keepalive/forwarder
-    // abort handles!) as a local of `spawn`, dropped at return — aborting
-    // every watcher the session just started. An async fn parameter is a
-    // whole-struct move; no dissection.
+    // edition-2021 per-field capture dissection of async blocks would move
+    // `handle` (the `SessionHandle`, shared `started` vec included) into the
+    // block as disjoint fields rather than one value. An async fn parameter
+    // is a whole-struct move; no dissection.
     tokio::spawn(run_watchdog(handle, cfg, live, shutdown, rx)).abort_handle()
 }
 
@@ -780,18 +804,14 @@ async fn run_watchdog(
                 // mid-teardown), then remove the map entry so engine
                 // status/stop see a session that is observably gone.
                 fail_record(&wd.cfg.dirs, &report, wd.reconnects);
+                // The failure detail goes into the shared report slot
+                // before the give-up signal fires: the serving CLI reads it
+                // there to print the cause and exit.
+                publish_report_with(&live, &handle.id, |fresh, _| {
+                    fresh.failure = Some(report.clone());
+                })
+                .await;
                 if let Some(entry) = lock_entry(&live, &handle.id) {
-                    if let Some(slot) = entry.live_report_slot() {
-                        let mut fresh =
-                            ConnectionReport::new(entry.hop_reports(), entry.exit_hop_id.clone());
-                        {
-                            let old = slot.read().await;
-                            fresh.active_scan_profile = old.active_scan_profile.clone();
-                            fresh.active_obfuscation = old.active_obfuscation.clone();
-                        }
-                        fresh.failure = Some(report.clone());
-                        *slot.write().await = fresh;
-                    }
                     // Instances the attempts already unwound are stopped;
                     // `stop()` is not idempotent, so the terminal teardown
                     // only covers what is still live (the kept prefix).
@@ -863,8 +883,7 @@ async fn run_watchdog(
                 });
                 // Ownership of the segment moves into the entry on success;
                 // the Option keeps it for the vanished path (unwind) without
-                // ever cloning it (a leftover `StartedHop` aborts the live
-                // hops' watchers on drop).
+                // a second owner.
                 let mut segment = Some(started);
                 let vanished = {
                     let mut map = lock_map(&live);
@@ -885,9 +904,7 @@ async fn run_watchdog(
                         // the race): the freshly built segment would be
                         // orphaned — live tunnels and watcher tasks with no
                         // owner. Mirror the GaveUp arm's re-check and unwind
-                        // it below, outside the map lock (unwind awaits);
-                        // `StartedHop::drop` cannot stop hops, only abort
-                        // their watchers.
+                        // it below, outside the map lock (unwind awaits).
                         None => true,
                     }
                 };
@@ -1886,6 +1903,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.dirs.config_dir);
     }
 
+    /// The slot has several writers (the CLI's byte-counter refresh, the
+    /// watchdog's degrade and terminal publishes). Each one rebuilds the
+    /// document from its own view, so a publish must carry over the fields
+    /// it does not own instead of erasing them: here the relay byte
+    /// counters the CLI refresh wrote before the watchdog published.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_report_carries_over_fields_it_does_not_own() {
+        let slot = Arc::new(tokio::sync::RwLock::new(ConnectionReport::new(
+            Vec::new(),
+            "h-0".to_string(),
+        )));
+        {
+            let mut r = slot.write().await;
+            r.bytes_in = Some(1234);
+            r.bytes_out = Some(5678);
+            r.active_scan_profile = Some("balanced".to_string());
+        }
+        let live: LiveMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let f = fixture("publish-carry", "wdog-hop");
+        lock_map(&live).insert(
+            f.handle.id.clone(),
+            SessionHandle {
+                live_report: Arc::new(std::sync::RwLock::new(Some(slot.clone()))),
+                ..f.handle.clone()
+            },
+        );
+
+        publish_report(&live, &f.handle.id, true, 2).await;
+
+        let r = slot.read().await;
+        assert_eq!(r.session_state.as_deref(), Some("degraded"));
+        assert_eq!(r.reconnects, Some(2));
+        assert_eq!(r.active_scan_profile.as_deref(), Some("balanced"));
+        assert_eq!(
+            (r.bytes_in, r.bytes_out),
+            (Some(1234), Some(5678)),
+            "a publish must not erase the relay counters another writer set"
+        );
+        drop(r);
+        f.handle.stop_all().await.expect("teardown");
+        let _ = std::fs::remove_dir_all(&f.dirs.config_dir);
+    }
+
     /// (b) Rebuild always fails (flaky-build double): after the bounded
     /// attempts the session goes Failed with a cause naming the attempts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2091,7 +2151,7 @@ mod tests {
     /// (S2) A stop landing mid-rebuild must tear down the hops the rebuild
     /// already started, not only the pre-rebuild segment: the rebuild future
     /// is dropped (stop select / abort), so nobody else can call `stop()` on
-    /// them — `StartedHop::drop` only aborts watchers. The two-hop stall
+    /// them. The two-hop stall
     /// double builds its first rebuilt hop and parks on the second, so the
     /// first one is live and unowned when the stop lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2280,8 +2340,7 @@ mod tests {
         assert_eq!(hop_stops(0), 1, "the dying hop stopped exactly once");
         assert_eq!(hop_stops(1), 0, "the rebuilt hop is still the live one");
         // The pending slot and the swap are bookkeeping, not ownership:
-        // neither may abort the watchers of the installed hops
-        // (`StartedHop::drop` aborts them, so a stored/leftover clone would).
+        // neither may abort the watchers of the installed hops.
         // The forwarder is the hop bus's only receiver and pumps it into the
         // session bus, so a live watcher is observable end to end.
         let live = handle.started_hops();
@@ -2308,6 +2367,126 @@ mod tests {
         assert!(
             matches!(reached, Ok(Ok(HopEvent::Congested { dropped: 1, .. }))),
             "the rebuilt hop's events still reach the session bus"
+        );
+        abort.abort();
+        handle.stop_all().await.expect("teardown");
+        let _ = std::fs::remove_dir_all(&f.dirs.config_dir);
+    }
+
+    /// A read-only observer (`hop_reports`, the engine's `session_report`
+    /// and the CLI status path) drops a clone of every installed hop. That
+    /// must leave the hops' watchers alive: only teardown aborts them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_snapshot_drop_keeps_installed_watchers_alive() {
+        RECOVER_BUILDS.store(u64::MAX - 3, Ordering::SeqCst); // healthy builds only
+        hop_reg_reset();
+        let f = fixture("report-snapshot", "wdog-hop");
+        let started = initial_bring_up(
+            "wdog-hop",
+            &f.handle.events,
+            crate::session::net::KeepalivePolicy {
+                enabled: true,
+                interval_secs: 1,
+            },
+        )
+        .await;
+        let handle = reinsert(&f, |h| {
+            h.wire_exit(started, None, None);
+            h
+        });
+        assert!(!handle.hop_reports().is_empty(), "one hop to report on");
+        // `abort` only schedules the cancellation: the task drops its
+        // receiver on a later scheduler pass, so a synchronous count proves
+        // nothing. Let any abort land, then require the forwarder alive.
+        let hop_bus = hop_events(0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            hop_bus.receiver_count(),
+            1,
+            "a report snapshot must not abort the installed hop's forwarder"
+        );
+        let mut session_rx = handle.events.subscribe();
+        hop_bus
+            .send(HopEvent::Congested {
+                hop_id: "h-0".into(),
+                dropped: 1,
+            })
+            .expect("the live forwarder keeps the hop bus subscribed");
+        let reached = tokio::time::timeout(Duration::from_secs(2), session_rx.recv()).await;
+        assert!(
+            matches!(reached, Ok(Ok(HopEvent::Congested { dropped: 1, .. }))),
+            "the installed hop's events still reach the session bus"
+        );
+        handle.stop_all().await.expect("teardown");
+        let _ = std::fs::remove_dir_all(&f.dirs.config_dir);
+    }
+
+    /// A mid-chain failure rebuilds only the failed segment. The rebuild
+    /// used to re-bring-up the WHOLE spec list: the kept prefix stayed
+    /// live while a second copy of it was dialed — through the kept hop's
+    /// own dialer, a tunnel nested inside itself — leaving a 2-hop chain
+    /// with 3 installed hops and a mislabelled report.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_chain_rebuild_rebuilds_only_the_failed_segment() {
+        RECOVER_BUILDS.store(u64::MAX - 3, Ordering::SeqCst); // healthy builds only
+        hop_reg_reset();
+        let specs = vec![
+            plugin_spec("wdog-hop", "h-0"),
+            plugin_spec("wdog-hop", "h-1"),
+        ];
+        let f = fixture_chain("segment", specs.clone());
+        let started = initial_bring_up_chain(
+            specs,
+            &f.handle.events,
+            crate::session::net::KeepalivePolicy {
+                enabled: false,
+                interval_secs: 1,
+            },
+        )
+        .await;
+        let handle = reinsert(&f, |h| {
+            h.wire_exit(started, None, None);
+            h
+        });
+        let cfg = test_watchdog_cfg(&f.dirs);
+        let abort = spawn(handle.clone(), cfg, f.live.clone(), f.stop_rx.clone());
+        // The inner hop dies; the outer one is healthy and kept.
+        handle
+            .events
+            .send(HopEvent::Failed {
+                hop_id: "h-1".into(),
+                cause: "injected inner death".into(),
+            })
+            .expect("session bus send");
+        let up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            Session::load(&f.dirs)
+                .ok()
+                .and_then(|s| (s.state == SessionState::Up && s.reconnects == 1).then_some(s))
+        })
+        .await;
+        assert!(
+            up.is_some(),
+            "the segment rebuild restores Up with reconnects == 1, got {:?}",
+            Session::load(&f.dirs).map(|s| (s.state, s.reconnects))
+        );
+
+        let live = handle.started_hops();
+        let ids: Vec<&str> = live.iter().map(|s| s.hop_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["h-0", "h-1"],
+            "exactly the chain's hops are installed: the kept prefix is not duplicated"
+        );
+        assert_eq!(
+            hop_stops(0),
+            0,
+            "the kept outer hop is never stopped by an inner-hop rebuild"
+        );
+        assert_eq!(hop_stops(1), 1, "the failed inner hop is stopped once");
+        assert_eq!(
+            RECOVER_BUILDS.load(Ordering::SeqCst) - (u64::MAX - 3),
+            3,
+            "two initial builds + ONE rebuild build, not two"
         );
         abort.abort();
         handle.stop_all().await.expect("teardown");

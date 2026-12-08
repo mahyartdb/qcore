@@ -268,8 +268,8 @@ pub struct SessionHandle {
     /// by [`lifecycle::bring_up_tracked`] as each one comes up. `stop_all`
     /// sweeps this slot: a stop aborts the watchdog task (or wins its stop
     /// select), which drops the rebuild future — dropping a future cannot
-    /// await `RunningHop::stop`, and `StartedHop::drop` only aborts watchers,
-    /// so without this slot the already-started hops keep live sockets.
+    /// await `RunningHop::stop`, so without this slot the already-started
+    /// hops keep live sockets.
     pub(crate) pending_rebuild: Arc<PendingRebuild>,
     /// Instances already stopped while rebuilding (by [`StartedHop::instance`]).
     /// The degraded window keeps the stopped segment in the live vec until
@@ -302,6 +302,11 @@ pub struct SessionHandle {
     /// session id (same rule as every other leave-live path). `None` for
     /// bare/embedder handles.
     pub(crate) give_up_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// This session's relay byte counters: what the proxy serve path counts
+    /// into and what `Engine::session_report` reads. Per session, never a
+    /// process-wide current: a second session in the same process must not
+    /// inherit the first's bytes.
+    relay_counters: Arc<crate::session::proxy::RelayCounters>,
     /// Current egress (exit dialer + tunnel resolver), refreshed by the
     /// watchdog on rebuild so a CLI proxy that captured this handle serves
     /// new connections through the rebuilt exit without learning about
@@ -349,9 +354,8 @@ pub struct LiveExit {
 pub(crate) type Retired = Arc<std::sync::Mutex<Vec<Arc<dyn qcore_transport_api::RunningHop>>>>;
 
 /// A hop a rebuild has started but not installed, in the pieces teardown
-/// needs. Deliberately not a `StartedHop`: that type aborts its watchers on
-/// drop, and discarding bookkeeping must never abort the watchers of a hop
-/// that went on to be installed. Dropping this record is inert.
+/// needs. Dropping this record is inert: only `unwind` / `stop_all` abort
+/// the watchers it names.
 pub(crate) struct PendingHop {
     hop: Arc<dyn qcore_transport_api::RunningHop>,
     keepalive: Option<tokio::task::AbortHandle>,
@@ -512,6 +516,7 @@ impl SessionHandle {
             unwound: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             retired: Arc::new(std::sync::Mutex::new(Vec::new())),
             give_up_cleanup: None,
+            relay_counters: Arc::new(crate::session::proxy::RelayCounters::default()),
             exit: Arc::new(std::sync::RwLock::new(LiveExit::default())),
             events,
             stop_signal: Arc::new(stop_tx),
@@ -588,6 +593,13 @@ impl SessionHandle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// This session's relay byte counters: pass them to the proxy serve
+    /// path (`serve_socks_*` / `serve_http_*`) so the session's report
+    /// counts exactly the traffic its own listeners relayed.
+    pub fn relay_counters(&self) -> Arc<crate::session::proxy::RelayCounters> {
+        self.relay_counters.clone()
     }
 
     /// Poison-tolerant write guard (same restore policy as the live map).
@@ -1127,9 +1139,23 @@ impl SessionLock {
                 Ok(SessionLock { path, token })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if session_lock_is_stale(&path) {
-                    let _ = std::fs::remove_file(&path);
-                    return SessionLock::acquire(dirs);
+                // A stale lock is stolen exactly once, then the create is
+                // retried once. Recursing into `acquire` instead recursed
+                // until the stack overflowed whenever the removal kept
+                // failing: Windows refuses to delete a file a process holds
+                // open without delete sharing (an AV or indexer scan), so
+                // the file stayed and was still stale on every pass.
+                if session_lock_is_stale(&path) && std::fs::remove_file(&path).is_ok() {
+                    return std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map(|mut f| {
+                            use std::io::Write as _;
+                            let _ = f.write_all(token.as_bytes());
+                            SessionLock { path, token }
+                        })
+                        .map_err(|_| SESSION_LOCK_HELD.to_string());
                 }
                 Err(SESSION_LOCK_HELD.to_string())
             }
@@ -1785,6 +1811,76 @@ mod tests {
             lock.assert_ours(&dirs).is_err(),
             "another owner's token is not ours"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stale lock whose removal keeps failing must fail closed with the
+    /// held wording. This recursed without bound instead: Windows refuses
+    /// to delete a file a process holds open without delete sharing (an AV
+    /// or indexer scan), and the crash was a stack overflow on every start.
+    #[cfg(windows)]
+    #[test]
+    fn unstoppable_removal_of_a_stale_lock_fails_closed() {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sa: *mut core::ffi::c_void,
+                disp: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        }
+
+        let (root, dirs) = fresh_dirs("lock-undeletable");
+        dirs.ensure_dirs().expect("dirs");
+        let path = session_lock_path(&dirs);
+        std::fs::write(&path, "crashed-holder\ns-old").expect("seed stale lock");
+        // GENERIC_READ, share READ|WRITE only: no FILE_SHARE_DELETE, so the
+        // holder's presence denies every removal attempt.
+        let holder = unsafe {
+            CreateFileW(
+                path.as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>()
+                    .as_ptr(),
+                0x8000_0000,
+                0x1 | 0x2,
+                std::ptr::null_mut(),
+                3,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            holder as isize != -1,
+            "the probe needs a live handle on the lock"
+        );
+        let aged = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open lock");
+        aged.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(601)),
+        )
+        .expect("age the lock past the stale window");
+        drop(aged);
+
+        let err = SessionLock::acquire(&dirs).expect_err("an undeletable stale lock is still held");
+        assert!(
+            err.contains("session lock is held"),
+            "names the held lock in the contract wording: {err}"
+        );
+
+        unsafe {
+            CloseHandle(holder);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

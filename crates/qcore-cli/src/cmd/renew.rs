@@ -23,7 +23,7 @@ pub struct RenewArgs {
     pub dirs: ProfileDirs,
 }
 
-fn selected_roles(hop: &str, dirs: &ProfileDirs) -> Result<Vec<IdentityRole>, i32> {
+fn selected_roles(hop: &str, dirs: &ProfileDirs, json: bool) -> Result<Vec<IdentityRole>, i32> {
     match hop {
         "outer" => Ok(vec![IdentityRole::Outer]),
         "inner" => Ok(vec![IdentityRole::Inner]),
@@ -42,14 +42,16 @@ fn selected_roles(hop: &str, dirs: &ProfileDirs) -> Result<Vec<IdentityRole>, i3
             Ok(existing)
         }
         _ => {
-            eprintln!("qcore: --hop must be outer|inner|both (exit 6)");
+            let msg = "--hop must be outer|inner|both";
+            crate::emit_prestart_usage_failure(json, msg);
+            exit::diag_exit(exit::USAGE, msg);
             Err(exit::USAGE)
         }
     }
 }
 
 pub async fn run(args: RenewArgs) -> i32 {
-    let roles = match selected_roles(&args.hop, &args.dirs) {
+    let roles = match selected_roles(&args.hop, &args.dirs, args.json) {
         Ok(r) => r,
         Err(code) => return code,
     };
@@ -57,6 +59,7 @@ pub async fn run(args: RenewArgs) -> i32 {
         args.license_key.as_deref(),
         args.license_file.as_deref(),
         args.non_interactive,
+        args.json,
     ) {
         Ok(k) => k,
         Err(code) => return code,

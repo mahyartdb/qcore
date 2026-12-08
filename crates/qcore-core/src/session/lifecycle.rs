@@ -409,21 +409,14 @@ pub(crate) async fn unwind(started: Vec<StartedHop>, claims: Claims) {
     let _ = stopping.await;
 }
 
-impl Drop for StartedHop {
-    /// Last-resort task hygiene: abort watchers so a handle dropped without
-    /// `stop_all()` does not linger tasks holding the hop alive. Socket and
-    /// sidecar teardown still needs `stop()` (`stop_all`); Drop cannot await
-    /// it, so this only stops the bleeding (fd/task growth per forgotten
-    /// session), not the session itself.
-    fn drop(&mut self) {
-        if let Some(keepalive) = &self.keepalive {
-            keepalive.abort();
-        }
-        if let Some(forwarder) = &self.forwarder {
-            forwarder.abort();
-        }
-    }
-}
+// Deliberately no `Drop`: the watcher abort handles are shared by every
+// clone, so aborting on drop tears down the watchers of hops that are
+// still installed whenever a read-only snapshot (`hop_reports`, the
+// watchdog's own snapshots) is dropped. Teardown (`unwind`, `stop_all`)
+// aborts the watchers itself. The cost: a `StartedHop` dropped without
+// either — a handle its owner forgets to stop — lingers its watcher tasks
+// until the runtime shuts down. Every owner in this crate stops its hops;
+// a new one must too.
 
 impl StartedHop {
     /// Allocation identity of the running hop. A watchdog rebuild reuses the
@@ -599,8 +592,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_handle_aborts_watchers() {
-        // A StartedHop dropped without stop_all() must not linger tasks.
+    async fn teardown_aborts_watchers_of_every_clone() {
+        // `StartedHop` has no `Drop` on purpose: a clone's drop must not
+        // abort watchers the installed hop still needs. Teardown is the
+        // only aborter, and it must reach the shared tasks even while
+        // other clones of the same hop are still alive.
         let hop: Arc<dyn RunningHop> = Arc::new(StubHop {
             events: tokio::sync::broadcast::channel(16).0,
         });
@@ -642,7 +638,9 @@ mod tests {
             started.keepalive.clone().expect("ka"),
             started.forwarder.clone().expect("fw"),
         );
-        drop(started);
+        // A snapshot outlives the teardown: dropping it later is inert.
+        let snapshot = started.clone();
+        unwind(vec![started], Claims::default()).await;
         let mut finished = false;
         for _ in 0..100 {
             if ka.is_finished() && fw.is_finished() {
@@ -651,7 +649,8 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        assert!(finished, "dropped handle left watcher tasks behind");
+        assert!(finished, "teardown left watcher tasks behind");
+        drop(snapshot);
     }
 
     // --- bring_up fail-closed unwind (FR-027): zero partial state on any

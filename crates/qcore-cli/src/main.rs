@@ -79,10 +79,9 @@ struct GlobalOpts {
 fn check_globals(cli: &Cli) -> Result<GlobalOpts, i32> {
     if let Some(d) = cli.max_depth {
         if !(1..=5).contains(&d) {
-            exit::diag_exit(
-                exit::USAGE,
-                &format!("--max-depth {d} outside 1..=5 (hard limit 5)"),
-            );
+            let msg = format!("--max-depth {d} outside 1..=5 (hard limit 5)");
+            emit_prestart_usage_failure(cli.json, &msg);
+            exit::diag_exit(exit::USAGE, &msg);
             return Err(exit::USAGE);
         }
     }
@@ -90,7 +89,9 @@ fn check_globals(cli: &Cli) -> Result<GlobalOpts, i32> {
     // Same range the FFI clamps to (`qcore_engine_new`): an unrepresentable
     // budget would overflow the engine's deadline arithmetic.
     if !(1..=86_400).contains(&timeout_secs) {
-        eprintln!("qcore: --timeout {timeout_secs} outside 1..=86400 seconds (exit 6)");
+        let msg = format!("--timeout {timeout_secs} outside 1..=86400 seconds");
+        emit_prestart_usage_failure(cli.json, &msg);
+        exit::diag_exit(exit::USAGE, &msg);
         return Err(exit::USAGE);
     }
     Ok(GlobalOpts {
@@ -510,9 +511,12 @@ async fn async_main(cli: Cli) -> i32 {
             file,
             obfuscation,
         } => {
-            let engine = cmd::preflight::default_engine(dirs.clone());
+            // The chain file's own `max_depth` is only known once the
+            // inputs resolve, and parsing is depth-independent: a default
+            // engine parses, then the validating engine carries the depth
+            // `connect` would use.
             let mut inputs = match cmd::preflight::resolve_inputs(
-                &engine,
+                &cmd::preflight::default_engine(dirs.clone()),
                 chain.as_deref(),
                 chain_file.as_deref(),
                 file.as_deref(),
@@ -520,6 +524,9 @@ async fn async_main(cli: Cli) -> i32 {
             ) {
                 Ok(i) => i,
                 Err((code, msg)) => {
+                    if cli.json {
+                        emit_prestart_usage_failure(true, &msg);
+                    }
                     exit::diag_exit(code, &msg);
                     return code;
                 }
@@ -529,6 +536,19 @@ async fn async_main(cli: Cli) -> i32 {
                     return cmd::preflight::reject_obfuscation_without_target(profile, cli.json);
                 }
             }
+            // The same depth `connect` validates against: the global
+            // `--max-depth`, else the chain file's own, else the engine's
+            // default. A hardcoded default made `preflight` reject chains
+            // `connect` accepts.
+            let depth = globals
+                .max_depth
+                .or(inputs.max_depth)
+                .unwrap_or_else(|| qcore_core::api::EngineConfig::default().max_depth);
+            let engine = qcore_core::api::Engine::new(qcore_core::api::EngineConfig {
+                dirs: dirs.clone(),
+                max_depth: depth,
+                ..qcore_core::api::EngineConfig::default()
+            });
             cmd::preflight::run_resolved(&engine, &inputs, cli.json, globals.quiet)
         }
         Commands::Status => run_status(cli.json, &dirs),
@@ -1224,7 +1244,9 @@ async fn run_connect(o: ConnectOpts) -> i32 {
                 // Pre-start failure, not a hop failure: no hop has started,
                 // so the usage code (6) matches --bind syntax/policy above
                 // (contracts/cli.md §4, proxy surface row).
-                eprintln!("qcore: --bind {addr} unavailable: {e} (exit 6)");
+                let msg = format!("--bind {addr} unavailable: {e}");
+                emit_prestart_usage_failure(o.json, &msg);
+                exit::diag_exit(exit::USAGE, &msg);
                 return exit::USAGE;
             }
         },
@@ -1236,7 +1258,9 @@ async fn run_connect(o: ConnectOpts) -> i32 {
         Some(addr) => match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => Some(l),
             Err(e) => {
-                eprintln!("qcore: --http-proxy {addr} unavailable: {e} (exit 6)");
+                let msg = format!("--http-proxy {addr} unavailable: {e}");
+                emit_prestart_usage_failure(o.json, &msg);
+                exit::diag_exit(exit::USAGE, &msg);
                 return exit::USAGE;
             }
         },
@@ -1277,8 +1301,10 @@ async fn run_connect(o: ConnectOpts) -> i32 {
     // CLI, so populating here is the only surface for status over the
     // control channel. Counters advance live as relays move bytes (the
     // status-refresh loop below keeps the slot current after this snapshot).
+    // The session's own counters: a status report never shows another
+    // session's bytes.
     if proxy_bound {
-        let (rx, tx) = qcore_core::session::proxy::relay_byte_totals();
+        let (rx, tx) = handle.relay_counters().totals();
         if rx > 0 || tx > 0 {
             report.bytes_in = Some(rx);
             report.bytes_out = Some(tx);
@@ -1409,6 +1435,7 @@ async fn run_connect(o: ConnectOpts) -> i32 {
                         ))
                     }),
                 router.clone(),
+                handle.relay_counters(),
             ),
         );
     }
@@ -1438,6 +1465,7 @@ async fn run_connect(o: ConnectOpts) -> i32 {
                     ))
                 }),
             router.clone(),
+            handle.relay_counters(),
         ));
     }
 
@@ -1451,6 +1479,7 @@ async fn run_connect(o: ConnectOpts) -> i32 {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let status_slot = shared_report.clone();
     let status_proxy_bound = proxy_bound;
+    let status_counters = handle.relay_counters();
     let status_refresh = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1459,13 +1488,15 @@ async fn run_connect(o: ConnectOpts) -> i32 {
             if !status_proxy_bound {
                 continue;
             }
-            let (rx, tx) = qcore_core::session::proxy::relay_byte_totals();
-            let mut fresh = status_slot.read().await.clone();
+            let (rx, tx) = status_counters.totals();
+            // Read-modify-write under one guard: the watchdog publishes
+            // degrade and failure state into this same slot, and a write
+            // from a stale copy would erase it.
+            let mut fresh = status_slot.write().await;
             if rx > 0 || tx > 0 {
                 fresh.bytes_in = Some(rx);
                 fresh.bytes_out = Some(tx);
             }
-            *status_slot.write().await = fresh;
         }
     });
     tokio::spawn(control::serve_control_shared(
@@ -1514,8 +1545,7 @@ async fn run_connect(o: ConnectOpts) -> i32 {
     }
     let _ = handle.stop_all().await;
     status_refresh.abort();
-    session.state = SessionState::Stopped;
-    if let Err(e) = session.save(&dirs) {
+    if let Err(e) = save_stopped(&dirs, &session) {
         // The tunnel is already down; a failed record write must not turn a
         // successful stop into a failure (the next `status` re-probes and
         // converges), but it must not be silent either. Informational note,
@@ -2172,6 +2202,16 @@ fn mark_stopped(dirs: &ProfileDirs) {
     }
 }
 
+/// Record the stop of the session this process ran. `session` is the copy
+/// built at start; the watchdog has since rewritten the stored record
+/// (rebuild count, failure), so the stop converges what is on disk and only
+/// falls back to the in-memory copy when no record can be read.
+fn save_stopped(dirs: &ProfileDirs, session: &Session) -> std::io::Result<()> {
+    let mut stored = Session::load(dirs).unwrap_or_else(|_| session.clone());
+    stored.state = SessionState::Stopped;
+    stored.save(dirs)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -2223,6 +2263,47 @@ mod tests {
             Commands::Connect { no_scan, .. } => !*no_scan,
             _ => panic!("expected connect subcommand"),
         }
+    }
+
+    /// The foreground stop writes the record from its in-memory `session`,
+    /// which the watchdog never touches: it mutates the on-disk record
+    /// (rebuild count, failure) through its own load-modify-save. The stop
+    /// must converge the stored record, not clobber it with the stale copy.
+    #[test]
+    fn foreground_stop_keeps_the_watchdogs_record_history() {
+        let root = std::env::temp_dir().join(format!(
+            "qcore-stop-record-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let dirs = ProfileDirs {
+            config_dir: root.join("config"),
+            profile_dir: root.join("profiles"),
+        };
+        dirs.ensure_dirs().expect("dirs");
+        let chain = qcore_core::chain::Chain {
+            hops: vec![],
+            max_depth: 3,
+        };
+        let mut stored = Session::new("s-stop".into(), &chain, Default::default(), 1);
+        let _ = stored.transition(SessionState::Starting);
+        let _ = stored.transition(SessionState::Up);
+        let _ = stored.transition(SessionState::Degraded);
+        stored.reconnects = 3;
+        stored.save(&dirs).expect("seed the watchdog-owned record");
+
+        // What `run_connect` still holds: the copy built at start.
+        let local = Session::new("s-stop".into(), &chain, Default::default(), 1);
+
+        save_stopped(&dirs, &local).expect("stop saves the record");
+
+        let back = Session::load(&dirs).expect("record");
+        assert_eq!(back.state, SessionState::Stopped, "stop is recorded");
+        assert_eq!(
+            back.reconnects, 3,
+            "the stop must not clobber the watchdog's rebuild count: {back:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

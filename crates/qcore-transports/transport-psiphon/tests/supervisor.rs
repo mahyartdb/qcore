@@ -116,6 +116,65 @@ async fn wait_for_stdin_report(path: &std::path::Path) -> u64 {
     }
 }
 
+/// The supervisor used to drop the stdout pipe's read end the moment it
+/// saw READY. A sidecar that logs to stdout after announcing readiness —
+/// production clients do — then hit a broken pipe on its next line; a
+/// Rust sidecar panics there and dies mid-serve. The pipe must stay
+/// drained for the sidecar's whole life.
+#[tokio::test]
+async fn sidecar_logging_after_ready_stays_alive() {
+    let mut cfg = base_config();
+    cfg.args = vec!["--log-after-ready".into()];
+    let sup = SidecarSupervisor::new(cfg);
+    let mut running = sup.spawn().await.expect("ready handshake");
+    // Plenty of time for many post-READY log lines to have been written.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        running.is_running(),
+        "a sidecar that logs after READY must not die of a closed stdout pipe"
+    );
+    running.teardown().await;
+}
+
+/// Secret delivery on stdin had no deadline: it ran before the readiness
+/// timer existed, so a sidecar that did not read stdin yet plus a secret
+/// larger than the pipe buffer parked `spawn` forever — the readiness
+/// timeout never started. Delivery is bounded by the same deadline.
+///
+/// On a platform whose pipe write parks until the child reads (Linux),
+/// this fails closed at the deadline naming the delivery. On Windows the
+/// pipe write resolves on its own after ~1.25 s with the child never
+/// reading (measured; independent of either deadline below), so there the
+/// test guards the bound rather than proving it.
+#[tokio::test]
+async fn stdin_secret_delivery_is_bounded_by_the_ready_timeout() {
+    let mut cfg = base_config();
+    // Reads stdin 30 s from now: the supervisor's write can only complete
+    // on its own deadline (where the pipe stalls).
+    cfg.args = vec!["--read-stdin-after-ms=30000".into()];
+    cfg.ready_timeout = Duration::from_secs(1);
+    // Far past any pipe buffer (64 KiB), so where the pipe is bounded the
+    // write cannot complete until the child reads.
+    cfg.secret = Some(SidecarSecret {
+        payload: vec![b'k'; 1024 * 1024],
+    });
+    let sup = SidecarSupervisor::new(cfg);
+    // Deadline + generous margin, far below the child's 30 s read delay:
+    // an unbounded delivery would still be parked here.
+    let spawned = tokio::time::timeout(Duration::from_secs(10), sup.spawn()).await;
+    match spawned {
+        Ok(Ok(running)) => {
+            // The pipe took the secret without the child reading (Windows).
+            running.teardown().await;
+        }
+        Ok(Err(e)) => assert!(
+            e.contains("stdin secret delivery") && e.contains("timed out"),
+            "a stalled delivery fails closed naming itself: {e}"
+        ),
+        Err(_) => panic!("stdin secret delivery hung past its deadline (no bound)"),
+    }
+}
+
 #[tokio::test]
 async fn no_ready_line_times_out_fail_closed() {
     let mut cfg = base_config();

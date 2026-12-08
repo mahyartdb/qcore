@@ -1670,9 +1670,14 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("imports dir");
         std::fs::write(dir.join(format!("{ref_name}.toml")), stored.to_toml())
             .expect("writes record");
-        let store = crate::config::secret::SecretStore::new(
+        // File backend only: the test wipes `secrets/` below and expects a
+        // miss. With the keyring enabled the secret could land there under a
+        // service the reader never consults, and this passes or fails by
+        // whether the host's keyring happened to take the write.
+        let store = crate::config::secret::SecretStore::with_backends(
             "qcore-imports-probe",
             dirs.config_dir.join("secrets"),
+            false,
         );
         for (field, secret) in &imp.secrets {
             store

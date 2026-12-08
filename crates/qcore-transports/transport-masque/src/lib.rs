@@ -22,8 +22,10 @@ use qcore_transport_api::{
     unspecified_bind, ByteStream, Capabilities, Dialer, HopConfig, HopError, HopErrorKind,
     HopEvent, HopHealth, ObfuscationFamily, RunningHop, TransportDescriptor, UdpFlow,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 static DESCRIPTOR: TransportDescriptor = TransportDescriptor {
     kind: "masque",
@@ -433,8 +435,26 @@ enum Conn {
         /// dropped AND every connection has drained, so the endpoint must be
         /// owned here — forgetting it leaks the driver and socket forever.
         endpoint: quinn::Endpoint,
+        /// The one reader of this connection's inbound datagrams; every UDP
+        /// flow subscribes to its destination here.
+        datagrams: Arc<H3DatagramRouter>,
+        /// The datagram reader task. It holds a connection handle, so it
+        /// would keep the connection alive (and park in `read_datagram`
+        /// forever) if the hop were dropped without `stop()`: `stop()`
+        /// aborts it, and the guard covers a drop without one.
+        datagram_reader: AbortOnDrop,
     },
     H2(H2Conn),
+}
+
+/// Aborts the task when dropped: ownership of a spawned task whose handle
+/// would otherwise be detached.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct H2Conn {
@@ -454,6 +474,9 @@ pub struct MasqueHop {
     /// Uplink carrier: per-dial H2 egress rides it when nested (T058).
     carrier: Arc<dyn Dialer>,
     events: tokio::sync::broadcast::Sender<HopEvent>,
+    /// Set by `stop()`: a stopped hop reports `Stopped` whatever its
+    /// connection looks like.
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MasqueHop {
@@ -491,6 +514,9 @@ impl MasqueHop {
         let _ = events.send(HopEvent::Started {
             hop_id: hop_id.clone(),
         });
+        // One datagram reader per connection, created before the handle
+        // moves into the hop (every dialer shares it).
+        let (datagrams, datagram_reader) = H3DatagramRouter::new(conn.clone());
         Ok(Arc::new(MasqueHop {
             hop_id,
             endpoint,
@@ -498,11 +524,14 @@ impl MasqueHop {
             conn: Conn::H3 {
                 conn,
                 endpoint: endpoint_builder,
+                datagrams,
+                datagram_reader,
             },
             // H3 is OS-direct QUIC in US3 (T058); the carrier is kept so the
             // dialer shape stays uniform.
             carrier,
             events,
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 
@@ -606,6 +635,7 @@ impl MasqueHop {
             }),
             carrier,
             events,
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 }
@@ -665,9 +695,12 @@ impl RunningHop for MasqueHop {
 
     fn dialer(&self) -> Arc<dyn Dialer> {
         match &self.conn {
-            Conn::H3 { conn, .. } => Arc::new(H3Dialer {
+            Conn::H3 {
+                conn, datagrams, ..
+            } => Arc::new(H3Dialer {
                 hop_id: self.hop_id.clone(),
                 conn: conn.clone(),
+                datagrams: datagrams.clone(),
                 local: self.local,
             }),
             Conn::H2(c) => Arc::new(H2DialerRef {
@@ -682,6 +715,9 @@ impl RunningHop for MasqueHop {
     }
 
     fn health(&self) -> HopHealth {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return HopHealth::Stopped;
+        }
         match &self.conn {
             Conn::H3 { conn, .. } => {
                 if conn.close_reason().is_some() {
@@ -705,7 +741,12 @@ impl RunningHop for MasqueHop {
 
     async fn stop(&self) -> Result<(), HopError> {
         match &self.conn {
-            Conn::H3 { conn, endpoint } => {
+            Conn::H3 {
+                conn,
+                endpoint,
+                datagram_reader,
+                ..
+            } => {
                 // Close the connection, then the endpoint: quinn's
                 // `Endpoint::close` immediately ceases accepting/sending new
                 // connections and signals every connection to close, so the
@@ -716,6 +757,11 @@ impl RunningHop for MasqueHop {
                 // still runs, so the order matters: close first, drop after.
                 conn.close(0u32.into(), b"stop");
                 endpoint.close(0u32.into(), b"stop");
+                // The datagram reader holds a connection handle: abort it
+                // so it releases that handle now, not whenever the close
+                // happens to surface in its read. Every flow's inbound
+                // channel closes with it.
+                datagram_reader.0.abort();
                 // Dropping happens implicitly when this `MasqueHop` (and the
                 // dialers cloned from it) go away; nothing is forgotten.
             }
@@ -723,6 +769,10 @@ impl RunningHop for MasqueHop {
             // holds stays open past teardown.
             Conn::H2(c) => c.driver.abort(),
         }
+        // Before the Stopped event: any health poll that follows the stop
+        // must already read `Stopped`.
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.events.send(HopEvent::Stopped {
             hop_id: self.hop_id.clone(),
         });
@@ -742,9 +792,88 @@ struct H2DialerRef {
     carrier: Arc<dyn Dialer>,
 }
 
+/// Inbound QUIC datagrams for one H3 connection, split by destination.
+///
+/// A connection has ONE datagram queue and `read_datagram` hands each
+/// frame to exactly one caller. When every flow read the queue itself,
+/// whichever flow polled first consumed the others' replies and dropped
+/// them (a dst it does not own). One reader task per connection now owns
+/// the queue and routes each frame by its `[len][dst]` prefix; each flow
+/// reads only its own channel.
+///
+/// Limitation, accepted deliberately: flows are keyed by destination, so
+/// two flows to the SAME destination share a channel and still race for
+/// its datagrams. Isolating those needs one QUIC stream per flow, which
+/// is a wire-protocol change.
+struct H3DatagramRouter {
+    flows: std::sync::Mutex<HashMap<SocketAddr, mpsc::Sender<Bytes>>>,
+}
+
+/// Per-destination inbound queue. Replies beyond it are dropped and
+/// counted: a slow reader is congestion, never unbounded growth.
+const H3_FLOW_QUEUE: usize = 256;
+
+impl H3DatagramRouter {
+    fn new(conn: quinn::Connection) -> (Arc<Self>, AbortOnDrop) {
+        let router = Arc::new(Self {
+            flows: std::sync::Mutex::new(HashMap::new()),
+        });
+        let task_router = router.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let dg = match conn.read_datagram().await {
+                    Ok(dg) => dg,
+                    // Connection closed (hop stop) or lost: every flow's
+                    // sender drops with this task, so each reader observes
+                    // the end instead of parking forever.
+                    Err(_) => break,
+                };
+                task_router.route(dg);
+            }
+        });
+        (router, AbortOnDrop(task.abort_handle()))
+    }
+
+    /// Register a flow's inbound queue. A second flow to the same
+    /// destination replaces the first (see the type's limitation note).
+    fn subscribe(&self, dst: SocketAddr) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(H3_FLOW_QUEUE);
+        self.flows.lock().unwrap().insert(dst, tx);
+        rx
+    }
+
+    /// Hand one frame to the flow that owns its destination.
+    fn route(&self, dg: Bytes) {
+        // The frame is `[len u8][dst][payload]`; the payload's length is
+        // implicit, so this cannot reuse `parse_dst_prefixed` (which needs
+        // the flow's dst to compare against).
+        let Some((&len, rest)) = dg.split_first() else {
+            return;
+        };
+        let len = len as usize;
+        let Some(dst_bytes) = rest.get(..len) else {
+            return;
+        };
+        let Ok(dst_s) = std::str::from_utf8(dst_bytes) else {
+            return;
+        };
+        let Ok(dst) = dst_s.parse::<SocketAddr>() else {
+            return;
+        };
+        let Some(tx) = self.flows.lock().unwrap().get(&dst).cloned() else {
+            return; // no flow owns this destination
+        };
+        // A closed or full queue drops the frame: the flow is gone or too
+        // slow, and blocking the shared reader would stall every flow.
+        let _ = tx.try_send(dg);
+    }
+}
+
 struct H3Dialer {
     hop_id: String,
     conn: quinn::Connection,
+    /// Per-destination split of the connection's inbound datagrams.
+    datagrams: Arc<H3DatagramRouter>,
     local: SocketAddr,
 }
 
@@ -776,6 +905,7 @@ impl Dialer for H3Dialer {
         prefix.extend_from_slice(dst_s.as_bytes());
         Ok(Box::new(QuicDgrams {
             hop_id: self.hop_id.clone(),
+            inbound: tokio::sync::Mutex::new(self.datagrams.subscribe(dst)),
             conn: self.conn.clone(),
             dst,
             prefix,
@@ -843,6 +973,10 @@ impl ByteStream for QuicStream {}
 
 struct QuicDgrams {
     hop_id: String,
+    /// This flow's share of the connection's inbound datagrams (see
+    /// [`H3DatagramRouter`]). Locked: `UdpFlow::recv_from` takes `&self`
+    /// while `Receiver::recv` needs `&mut`.
+    inbound: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     conn: quinn::Connection,
     dst: SocketAddr,
     /// Pre-encoded `[len u8][dst]` datagram header (flow is dst-bound).
@@ -886,13 +1020,18 @@ impl UdpFlow for QuicDgrams {
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), HopError> {
         // Debug-counted skip of malformed datagrams: one junk datagram must
         // not kill the whole flow. Fail-closed stays for framing that gates
-        // the whole stream (connection errors below).
+        // the whole connection (the channel closing below).
         let mut malformed: u64 = 0;
+        let mut inbound = self.inbound.lock().await;
         loop {
-            let dg =
-                self.conn.read_datagram().await.map_err(|e| {
-                    HopError::transport(self.hop_id.clone(), format!("datagram: {e}"))
-                })?;
+            // The reader task ends when the connection does, dropping every
+            // flow's sender: a closed channel is the connection error.
+            let dg = inbound.recv().await.ok_or_else(|| {
+                HopError::transport(
+                    self.hop_id.clone(),
+                    "datagram: connection closed (masque QUIC connection lost)",
+                )
+            })?;
             let frame = match parse_dst_prefixed(&dg, self.dst) {
                 Some(dst) => dst,
                 None => {

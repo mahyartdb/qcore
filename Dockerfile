@@ -1,9 +1,9 @@
 # Multi-stage build pinned to the workspace toolchain (rust-toolchain.toml
-# = 1.97.1 — the builder image must match, or edition/lint drift silently
+# = 1.100.1 — the builder image must match, or edition/lint drift silently
 # changes what compiles). Builder and runtime must also agree on glibc:
 # the builder is trixie (2.41), so the runtime is trixie-slim.
 
-FROM rust:1.97.1 AS builder
+FROM rust:1.100.1 AS builder
 WORKDIR /build
 
 # Dependency layer first: manifests only, so cargo caches the workspace

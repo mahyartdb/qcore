@@ -143,8 +143,9 @@ async fn read_exact_timeout(
 pub async fn serve_socks_via_dialer(
     listener: tokio::net::TcpListener,
     dialer: Arc<dyn Dialer>,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
-    serve_socks_via_dialer_with_policy(listener, dialer, FamilyPolicy::default()).await
+    serve_socks_via_dialer_with_policy(listener, dialer, FamilyPolicy::default(), counters).await
 }
 
 /// [`serve_socks_via_dialer`] with an explicit family policy for IPv6 gating
@@ -153,9 +154,17 @@ pub async fn serve_socks_via_dialer_with_policy(
     listener: tokio::net::TcpListener,
     dialer: Arc<dyn Dialer>,
     policy: FamilyPolicy,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
-    serve_socks_via_dialer_with_services(listener, dialer, policy, PeerPolicy::default(), None)
-        .await
+    serve_socks_via_dialer_with_services(
+        listener,
+        dialer,
+        policy,
+        PeerPolicy::default(),
+        None,
+        counters,
+    )
+    .await
 }
 
 /// [`serve_socks_via_dialer_with_policy`] plus an explicit [`PeerPolicy`].
@@ -164,8 +173,9 @@ pub async fn serve_socks(
     dialer: Arc<dyn Dialer>,
     policy: FamilyPolicy,
     peers: PeerPolicy,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
-    serve_socks_via_dialer_with_services(listener, dialer, policy, peers, None).await
+    serve_socks_via_dialer_with_services(listener, dialer, policy, peers, None, counters).await
 }
 
 /// The full serve path: dialer + family policy + peer filter + optional
@@ -179,6 +189,7 @@ pub async fn serve_socks_via_dialer_with_services(
     policy: FamilyPolicy,
     peers: PeerPolicy,
     resolver: Option<Arc<TunnelResolver>>,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     serve_socks_via_dialer_with_routing(
         listener,
@@ -187,6 +198,7 @@ pub async fn serve_socks_via_dialer_with_services(
         peers,
         resolver,
         Arc::new(Router::all_proxy()),
+        counters,
     )
     .await
 }
@@ -202,6 +214,7 @@ pub async fn serve_socks_via_dialer_with_routing(
     peers: PeerPolicy,
     resolver: Option<Arc<TunnelResolver>>,
     router: Arc<Router>,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let udp_slots = Arc::new(tokio::sync::Semaphore::new(MAX_UDP_ASSOCIATIONS));
@@ -230,6 +243,7 @@ pub async fn serve_socks_via_dialer_with_routing(
         let resolver = resolver.clone();
         let router = router.clone();
         let udp_slots = udp_slots.clone();
+        let counters = counters.clone();
         // Unbounded spawn is a task-exhaustion primitive: shed load by
         // closing the socket when every slot is busy.
         let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -245,6 +259,7 @@ pub async fn serve_socks_via_dialer_with_routing(
                 resolver.as_deref(),
                 &router,
                 &udp_slots,
+                &counters,
             )
             .await
             .ok();
@@ -271,6 +286,7 @@ pub async fn serve_http_proxy(
     policy: FamilyPolicy,
     peers: PeerPolicy,
     resolver: Option<Arc<TunnelResolver>>,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     serve_http_proxy_with_routing(
         listener,
@@ -279,6 +295,7 @@ pub async fn serve_http_proxy(
         peers,
         resolver,
         Arc::new(Router::all_proxy()),
+        counters,
     )
     .await
 }
@@ -292,6 +309,7 @@ pub async fn serve_http_proxy_with_routing(
     peers: PeerPolicy,
     resolver: Option<Arc<TunnelResolver>>,
     router: Arc<Router>,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -313,15 +331,23 @@ pub async fn serve_http_proxy_with_routing(
         let policy = policy.clone();
         let resolver = resolver.clone();
         let router = router.clone();
+        let counters = counters.clone();
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(socket);
             continue;
         };
         tokio::spawn(async move {
             let _permit = permit;
-            handle_http_connect(socket, &*dialer, &policy, resolver.as_deref(), &router)
-                .await
-                .ok();
+            handle_http_connect(
+                socket,
+                &*dialer,
+                &policy,
+                resolver.as_deref(),
+                &router,
+                &counters,
+            )
+            .await
+            .ok();
         });
     }
 }
@@ -333,6 +359,7 @@ async fn handle_connect(
     resolver: Option<&TunnelResolver>,
     router: &Router,
     udp_slots: &Arc<tokio::sync::Semaphore>,
+    counters: &Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     let mut socket = socket;
     let mut hdr = [0u8; 2];
@@ -364,7 +391,9 @@ async fn handle_connect(
         ));
     }
     match req[1] {
-        0x01 => handle_tcp_connect(socket, dialer, policy, resolver, router, req[3]).await,
+        0x01 => {
+            handle_tcp_connect(socket, dialer, policy, resolver, router, req[3], counters).await
+        }
         0x03 => {
             // The ASSOCIATE request's address is the client's expected
             // send-from endpoint (usually 0.0.0.0:0), not a routing target —
@@ -424,6 +453,7 @@ async fn handle_tcp_connect(
     resolver: Option<&TunnelResolver>,
     router: &Router,
     atyp: u8,
+    counters: &Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     let target = match read_addr(&mut socket, atyp, policy).await {
         Ok(t) => t,
@@ -509,7 +539,7 @@ async fn handle_tcp_connect(
         // domain resolves locally (that is direct's documented trade-off).
         // PeerPolicy and the relay bounds still apply (peer at accept, relay
         // below).
-        let upstream = match direct_connect(target).await {
+        let upstream = match direct_connect(target, DIAL_HOST_TIMEOUT).await {
             Ok(s) => s,
             Err(e) => {
                 write_reply(&mut socket, 0x05).await.ok();
@@ -526,6 +556,7 @@ async fn handle_tcp_connect(
             RELAY_IDLE_TIMEOUT,
             RELAY_TOTAL_BACKSTOP,
             RELAY_WATCHDOG_POLL,
+            counters.clone(),
         )
         .await;
     }
@@ -553,6 +584,7 @@ async fn handle_tcp_connect(
                             RELAY_IDLE_TIMEOUT,
                             RELAY_TOTAL_BACKSTOP,
                             RELAY_WATCHDOG_POLL,
+                            counters.clone(),
                         )
                         .await;
                     }
@@ -609,6 +641,7 @@ async fn handle_tcp_connect(
         RELAY_IDLE_TIMEOUT,
         RELAY_TOTAL_BACKSTOP,
         RELAY_WATCHDOG_POLL,
+        counters.clone(),
     )
     .await
 }
@@ -616,13 +649,46 @@ async fn handle_tcp_connect(
 /// Host-network TCP dial: the `direct` routing action's egress. A domain
 /// resolves through the OS resolver — direct means "outside the tunnel", so
 /// local resolution is the correct (and documented) behavior.
-async fn direct_connect(target: SocksTarget) -> std::io::Result<tokio::net::TcpStream> {
-    match target {
-        SocksTarget::Ip(addr) => tokio::net::TcpStream::connect(addr).await,
-        SocksTarget::Domain(host, port) => {
-            tokio::net::TcpStream::connect((host.as_str(), port)).await
+/// Direct egress on the host's own network stack, bounded by `budget`.
+/// Unbounded, a target that silently drops SYNs parked the connection
+/// task for as long as the OS kept retrying the connect (~21 s measured
+/// on Windows) while holding one of the proxy's connection permits.
+async fn direct_connect(
+    target: SocksTarget,
+    budget: std::time::Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let dial = async {
+        match target {
+            SocksTarget::Ip(addr) => tokio::net::TcpStream::connect(addr).await,
+            SocksTarget::Domain(host, port) => {
+                tokio::net::TcpStream::connect((host.as_str(), port)).await
+            }
         }
+    };
+    match tokio::time::timeout(budget, dial).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("direct dial exceeded {}s", budget.as_secs()),
+        )),
     }
+}
+
+/// The BND.ADDR to report for a relay bound to an unspecified address.
+/// `local` is the address of the control connection the client reached
+/// us on: what the client must send its datagrams to. Loopback only when
+/// that address cannot name the relay (itself unspecified, or another
+/// family than the relay).
+fn reported_bind(relay: SocketAddr, local: IpAddr) -> SocketAddr {
+    let usable = !local.is_unspecified() && local.is_ipv4() == relay.is_ipv4();
+    let ip = if usable {
+        local
+    } else if relay.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    };
+    SocketAddr::new(ip, relay.port())
 }
 
 /// RFC 1928 UDP ASSOCIATE: reply with a local relay endpoint, then ferry
@@ -679,18 +745,22 @@ async fn handle_udp_associate(
     };
     let mut relay_addr = relay.local_addr()?;
     if relay_addr.ip().is_unspecified() {
-        let port = relay_addr.port();
-        let loopback = if relay_addr.is_ipv4() {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else {
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        };
-        relay_addr = SocketAddr::new(loopback, port);
+        // The interface the client reached us on: what a non-loopback
+        // client must send its datagrams to. Loopback when that is itself
+        // unspecified (the address cannot be read, or is unroutable).
+        let local = socket.local_addr().map(|a| a.ip()).unwrap_or_else(|_| {
+            if relay_addr.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            }
+        });
+        relay_addr = reported_bind(relay_addr, local);
     }
     write_reply_with_bind(&mut socket, 0x00, relay_addr).await?;
 
     let (reply_tx, mut reply_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_RELAY_QUEUE);
-    let mut flows: HashMap<(SocketAddr, bool), Arc<dyn UdpFlow>> = HashMap::new();
+    let mut flows: HashMap<(SocketAddr, bool), UdpForwarder> = HashMap::new();
     // Client pin (S2.6): the TCP control connection's peer IP is the
     // associating client's identity — datagrams are accepted only from that
     // IP (any port: NAT reprices ports mid-association). First-datagram-wins
@@ -777,11 +847,11 @@ async fn handle_udp_associate(
                                 };
                                 Arc::from(flow)
                             };
-                            flows.insert(key, flow.clone());
-                            spawn_udp_forwarder(flow, dst_addr, reply_tx.clone());
+                            let flow = UdpForwarder::start(flow, dst_addr, reply_tx.clone());
+                            flows.insert(key, flow);
                         }
-                        let flow = flows.get(&key).expect("inserted or checked above");
-                        let _ = flow.send_to(&buf[payload_at..n], dst_addr).await;
+                        let forwarder = flows.get(&key).expect("inserted or checked above");
+                        let _ = forwarder.flow.send_to(&buf[payload_at..n], dst_addr).await;
                     }
                 }
             }
@@ -818,30 +888,59 @@ async fn handle_udp_associate(
     }
 }
 
-/// One forwarder per dialed destination: tunnels datagrams back to the
-/// relay loop through `reply_tx`. Ends on its own when the association
-/// ends (the reply channel closes) or the flow errors.
-fn spawn_udp_forwarder(
+/// One destination's UDP flow plus the task that pumps its replies back
+/// to the relay loop. Dropping it ends that task: the forwarder parks in
+/// the flow's `recv_from`, so it cannot notice the association ended on
+/// its own — a destination that went silent kept its task, flow and
+/// socket alive forever after the client disconnected. The association
+/// owns these in its flow map, which drops on every exit path.
+struct UdpForwarder {
+    flow: Arc<dyn UdpFlow>,
+    task: tokio::task::AbortHandle,
+}
+
+impl UdpForwarder {
+    fn start(
+        flow: Arc<dyn UdpFlow>,
+        dst: SocketAddr,
+        reply_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    ) -> Self {
+        let task = tokio::spawn(forward_udp_replies(flow.clone(), dst, reply_tx));
+        Self {
+            flow,
+            task: task.abort_handle(),
+        }
+    }
+}
+
+impl Drop for UdpForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Tunnel datagrams from one dialed destination back to the relay loop
+/// through `reply_tx` until the owning [`UdpForwarder`] is dropped (the
+/// association ended) or the flow errors.
+async fn forward_udp_replies(
     flow: Arc<dyn UdpFlow>,
     dst: SocketAddr,
     reply_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; UDP_DATAGRAM_BUF];
-        loop {
-            match flow.recv_from(&mut buf).await {
-                Ok((n, _from)) => {
-                    // The flow is dialed to `dst` (connected-flow semantics):
-                    // replies are attributed to that destination, which is
-                    // the address the client's datagram named.
-                    if reply_tx.send((dst, buf[..n].to_vec())).await.is_err() {
-                        return; // association ended
-                    }
+    let mut buf = vec![0u8; UDP_DATAGRAM_BUF];
+    loop {
+        match flow.recv_from(&mut buf).await {
+            Ok((n, _from)) => {
+                // The flow is dialed to `dst` (connected-flow semantics):
+                // replies are attributed to that destination, which is
+                // the address the client's datagram named.
+                if reply_tx.send((dst, buf[..n].to_vec())).await.is_err() {
+                    return; // association ended
                 }
-                Err(_) => return, // flow gone
             }
+            Err(_) => return, // flow gone
         }
-    });
+    }
 }
 
 /// Resolve one UDP datagram destination: literal IPs pass the family gate;
@@ -913,10 +1012,19 @@ async fn route_udp_dst(
                 // The tunnel-resolved address decided the rule: use exactly
                 // that, never a second local resolution.
                 Some(addr) => UdpRoute::Direct(addr),
-                None => match tokio::net::lookup_host((host.as_str(), *port)).await {
-                    Ok(mut addrs) => addrs.next().map_or(UdpRoute::Drop, UdpRoute::Direct),
-                    Err(_) => UdpRoute::Drop,
-                },
+                None => {
+                    // Bounded like every other dial path: the OS resolver
+                    // has no deadline of its own.
+                    let lookup = tokio::time::timeout(
+                        DIAL_HOST_TIMEOUT,
+                        tokio::net::lookup_host((host.as_str(), *port)),
+                    )
+                    .await;
+                    match lookup {
+                        Ok(Ok(mut addrs)) => addrs.next().map_or(UdpRoute::Drop, UdpRoute::Direct),
+                        Ok(Err(_)) | Err(_) => UdpRoute::Drop,
+                    }
+                }
             },
         },
         Action::Proxy => {
@@ -1002,8 +1110,9 @@ async fn handle_http_connect(
     policy: &FamilyPolicy,
     resolver: Option<&TunnelResolver>,
     router: &Router,
+    counters: &Arc<RelayCounters>,
 ) -> std::io::Result<()> {
-    let head = match tokio::time::timeout(
+    let (head, trailing) = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         read_request_head(&mut socket, HTTP_HEAD_LIMIT),
     )
@@ -1031,7 +1140,7 @@ async fn handle_http_connect(
             ));
         }
         Ok(Err(HeadError::Io(e))) => return Err(e),
-        Ok(Ok(head)) => head,
+        Ok(Ok((head, trailing))) => (head, trailing),
     };
     let Some((method, target, version)) = parse_request_line(&head) else {
         write_http_reply(&mut socket, 400, "Bad Request", "")
@@ -1158,7 +1267,7 @@ async fn handle_http_connect(
     if let Some(target) = direct {
         // Direct egress: the host network stack, no tunnel dialer. Still
         // within the same relay bounds (and the accept-time peer filter).
-        let upstream = match direct_connect(target).await {
+        let upstream = match direct_connect(target, DIAL_HOST_TIMEOUT).await {
             Ok(s) => s,
             Err(e) => {
                 write_http_reply(&mut socket, 502, "Bad Gateway", "")
@@ -1170,15 +1279,11 @@ async fn handle_http_connect(
                 ));
             }
         };
-        socket
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        return relay_with_idle_bounds(
+        return establish_and_relay(
             socket,
             Box::new(TcpByteStream::new(upstream)),
-            RELAY_IDLE_TIMEOUT,
-            RELAY_TOTAL_BACKSTOP,
-            RELAY_WATCHDOG_POLL,
+            trailing,
+            counters,
         )
         .await;
     }
@@ -1206,17 +1311,7 @@ async fn handle_http_connect(
                 // falls through to the tunnel resolver.
                 match dialer.dial_host(&host, port, DIAL_HOST_TIMEOUT).await {
                     Ok(upstream) => {
-                        socket
-                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                            .await?;
-                        return relay_with_idle_bounds(
-                            socket,
-                            upstream,
-                            RELAY_IDLE_TIMEOUT,
-                            RELAY_TOTAL_BACKSTOP,
-                            RELAY_WATCHDOG_POLL,
-                        )
-                        .await;
+                        return establish_and_relay(socket, upstream, trailing, counters).await;
                     }
                     Err(e) if e.kind == HopErrorKind::Validation => {}
                     Err(e) => {
@@ -1265,15 +1360,32 @@ async fn handle_http_connect(
             ));
         }
     };
+    establish_and_relay(socket, upstream, trailing, counters).await
+}
+
+/// Answer CONNECT with 200, hand the upstream any bytes the client
+/// pipelined behind the request head, then relay.
+async fn establish_and_relay(
+    mut socket: tokio::net::TcpStream,
+    mut upstream: Box<dyn ByteStream>,
+    trailing: Vec<u8>,
+    counters: &Arc<RelayCounters>,
+) -> std::io::Result<()> {
     socket
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
+    if !trailing.is_empty() {
+        // Outside the relay's idle watchdog, so bounded here: an upstream
+        // that never takes the first bytes must not park the connection.
+        tokio::time::timeout(RELAY_IDLE_TIMEOUT, upstream.write_all(&trailing)).await??;
+    }
     relay_with_idle_bounds(
         socket,
         upstream,
         RELAY_IDLE_TIMEOUT,
         RELAY_TOTAL_BACKSTOP,
         RELAY_WATCHDOG_POLL,
+        counters.clone(),
     )
     .await
 }
@@ -1288,21 +1400,25 @@ enum HeadError {
 }
 
 /// Read one request head (through its terminating blank line, CRLF per
-/// RFC 7230). `cap` bounds the head: a peer streaming without terminating
-/// is dropped, never buffered unboundedly (detected at most one chunk past
+/// RFC 7230) plus whatever followed it in the same read: a client may
+/// pipeline its first tunnel bytes behind the request (a TLS ClientHello
+/// in the same segment is the common case), and those bytes are already
+/// off the socket when the head completes. The caller forwards them.
+/// `cap` bounds the head: a peer streaming without terminating is
+/// dropped, never buffered unboundedly (detected at most one chunk past
 /// the cap).
 async fn read_request_head(
     socket: &mut tokio::net::TcpStream,
     cap: usize,
-) -> Result<Vec<u8>, HeadError> {
+) -> Result<(Vec<u8>, Vec<u8>), HeadError> {
     let mut head = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
         if let Some(pos) = find_subslice(&head, b"\r\n\r\n") {
             // Keep the terminator: the request line's own CRLF is part of
             // the head `parse_request_line` splits on.
-            head.truncate(pos + 4);
-            return Ok(head);
+            let trailing = head.split_off(pos + 4);
+            return Ok((head, trailing));
         }
         if head.len() > cap {
             return Err(HeadError::TooLarge);
@@ -1539,45 +1655,25 @@ async fn write_reply_with_bind(
 /// Session relay byte aggregate: `tx` = client → exit, `rx` = exit →
 /// client; live-incremented by [`CountingStream`] on the client side
 /// (each byte counted once, Relaxed like the watchdog counter).
+///
+/// One per session, owned by the engine and handed to the proxy serve
+/// path. A process-wide "current" aggregate would misattribute bytes
+/// once a process runs more than one session.
 #[derive(Debug, Default)]
 pub struct RelayCounters {
     pub tx: AtomicU64,
     pub rx: AtomicU64,
 }
 
-/// The process's current aggregate: `Engine::start` attaches one per
-/// session (one session per process — the CLI session lock); `None` =
-/// no serving session (relays count into a detached sink).
-static CURRENT_RELAY_COUNTERS: std::sync::RwLock<Option<Arc<RelayCounters>>> =
-    std::sync::RwLock::new(None);
-
-/// Attach a fresh aggregate as the current one (once per `Engine::start`).
-/// The engine files the returned Arc under the session id; the relay path
-/// reaches the same Arc through the process-global above.
-pub fn attach_relay_counters() -> Arc<RelayCounters> {
-    let counters = Arc::new(RelayCounters::default());
-    *CURRENT_RELAY_COUNTERS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counters.clone());
-    counters
-}
-
-/// Current aggregate for the relay path; a detached sink when unattached
-/// (the bytes are counted, never misattributed to a session).
-fn current_relay_counters() -> Arc<RelayCounters> {
-    CURRENT_RELAY_COUNTERS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_default()
-}
-
-/// Current relay byte totals for the report path (`rx`, `tx`): the
-/// process-wide aggregate — the CLI serves exactly one session per process
-/// (session lock), so this IS the session's counters.
-pub fn relay_byte_totals() -> (u64, u64) {
-    let c = current_relay_counters();
-    (c.rx.load(Ordering::Relaxed), c.tx.load(Ordering::Relaxed))
+impl RelayCounters {
+    /// Relay byte totals for the report path: `(rx, tx)` — exit → client,
+    /// client → exit.
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.rx.load(Ordering::Relaxed),
+            self.tx.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// Wraps a stream and counts every byte moved through it — the input for
@@ -1678,9 +1774,9 @@ async fn relay_with_idle_bounds(
     idle: std::time::Duration,
     total: std::time::Duration,
     poll: std::time::Duration,
+    counters: Arc<RelayCounters>,
 ) -> std::io::Result<()> {
     let moved = Arc::new(AtomicU64::new(0));
-    let counters = current_relay_counters();
     let sink = Arc::new(RelayCounters::default());
     let (client_r, client_w) = tokio::io::split(client);
     let (upstream_r, upstream_w) = tokio::io::split(upstream);
@@ -1851,13 +1947,11 @@ mod tests {
     // --- relay byte counters (S3.1) ----------------------------------------
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn relay_counters_advance_after_a_round_trip() {
-        // Attach an aggregate (Engine::start's role) so the serve path
-        // increments THIS session's counters.
-        let counters = attach_relay_counters();
-        assert_eq!(counters.tx.load(Ordering::Relaxed), 0);
+    async fn http_relay_counters_advance_in_the_given_session_counters() {
+        // The HTTP CONNECT listener counts into the counters it was handed,
+        // like the SOCKS one: no process-wide aggregate is involved.
+        let counters = Arc::new(RelayCounters::default());
 
-        // Echo target + proxy under test.
         let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1867,7 +1961,59 @@ mod tests {
         });
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(DirectDialer)));
+        tokio::spawn(serve_http_proxy(
+            proxy,
+            Arc::new(DirectDialer),
+            FamilyPolicy::default(),
+            PeerPolicy::default(),
+            None,
+            counters.clone(),
+        ));
+
+        let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        c.write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", echo_addr.port()).as_bytes())
+            .await
+            .unwrap();
+        let reply = http_read_reply(&mut c).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200"),
+            "CONNECT accepted: {reply}"
+        );
+        c.write_all(b"counted-http").await.unwrap();
+        let mut back = [0u8; 12];
+        c.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"counted-http");
+        let (rx, tx) = counters.totals();
+        assert!(
+            tx >= 12 && rx >= 12,
+            "the HTTP listener counts into the given session counters (rx={rx}, tx={tx})"
+        );
+        let _ = c.shutdown().await;
+    }
+
+    /// Two sessions in one process: the aggregate was a process-global that
+    /// every `Engine::start` overwrote, so after a second session started,
+    /// the first session's relay traffic was counted into the second's
+    /// report. Each serve path must count into the counters it was given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_counters_are_per_session_not_process_wide() {
+        let session_a = Arc::new(RelayCounters::default());
+        let session_b = Arc::new(RelayCounters::default());
+
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let (mut r, mut w) = s.split();
+            tokio::io::copy(&mut r, &mut w).await.ok();
+        });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(DirectDialer),
+            session_a.clone(),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         socks_greet(&mut c).await;
@@ -1882,17 +2028,22 @@ mod tests {
         let mut hdr = [0u8; 10];
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(hdr[1], 0x00);
-        c.write_all(b"counted").await.unwrap();
-        let mut back = [0u8; 7];
+        c.write_all(b"session-a").await.unwrap();
+        let mut back = [0u8; 9];
         c.read_exact(&mut back).await.unwrap();
-        assert_eq!(&back, b"counted");
-        // Counters advance live (before the relay even closes): the client
-        // stream's poll_read counts tx (client → exit), poll_write rx.
-        let (rx, tx) = relay_byte_totals();
-        assert!(tx >= 7, "client → exit bytes counted (tx={tx})");
-        assert!(rx >= 7, "exit → client bytes counted (rx={rx})");
+        assert_eq!(&back, b"session-a");
+
+        assert!(
+            session_a.tx.load(Ordering::Relaxed) >= 9,
+            "session A counts its own client → exit bytes (tx={})",
+            session_a.tx.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            session_b.tx.load(Ordering::Relaxed),
+            0,
+            "session B served nothing and must count nothing"
+        );
         let _ = c.shutdown().await;
-        let _ = counters;
     }
 
     // --- hostname-capable exits (S3.2) --------------------------------------
@@ -1911,6 +2062,7 @@ mod tests {
             FamilyPolicy::default(),
             PeerPolicy::default(),
             None,
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -1990,7 +2142,11 @@ mod tests {
         // Proxy under test.
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(DirectDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(DirectDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
@@ -2048,7 +2204,11 @@ mod tests {
     async fn dial_failure_sends_refused_reply() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(RefusingDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(RefusingDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         socks_greet(&mut c).await;
@@ -2074,6 +2234,7 @@ mod tests {
             proxy,
             Arc::new(DirectDialer),
             policy,
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -2101,6 +2262,7 @@ mod tests {
             proxy,
             Arc::new(DirectDialer),
             policy,
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -2159,7 +2321,11 @@ mod tests {
         });
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(DirectDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(DirectDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         socks_greet(&mut c).await;
@@ -2347,6 +2513,7 @@ mod tests {
             FamilyPolicy::default(),
             PeerPolicy::default(),
             Some(resolver),
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -2368,7 +2535,11 @@ mod tests {
     async fn domain_target_without_resolver_refuses_08() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(ProxyDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(ProxyDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let hdr = socks_request_domain(&mut c, "no-resolver.test", 443).await;
@@ -2391,6 +2562,7 @@ mod tests {
             FamilyPolicy::default(),
             PeerPolicy::default(),
             Some(resolver),
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -2474,6 +2646,109 @@ mod tests {
 
     /// Greet + UDP ASSOCIATE; asserts the success reply shape and returns
     /// the relay endpoint (BND.ADDR/BND.PORT).
+    /// A dialer whose UDP flows never receive, for leak tests: a real
+    /// socket (so `recv_from` genuinely parks) plus a flag that flips when
+    /// the flow is finally dropped.
+    struct QuietDialer {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct QuietFlow {
+        inner: tokio::net::UdpSocket,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for QuietFlow {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UdpFlow for QuietFlow {
+        async fn send_to(&self, buf: &[u8], dst: SocketAddr) -> Result<(), HopError> {
+            self.inner
+                .send_to(buf, dst)
+                .await
+                .map(|_| ())
+                .map_err(HopError::from)
+        }
+        // Never returns: a destination that went silent.
+        async fn recv_from(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr), HopError> {
+            std::future::pending().await
+        }
+        fn local_addr(&self) -> Result<SocketAddr, HopError> {
+            self.inner.local_addr().map_err(HopError::from)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Dialer for QuietDialer {
+        async fn dial_tcp(&self, _dst: SocketAddr) -> Result<Box<dyn ByteStream>, HopError> {
+            Err(HopError::validation("unused"))
+        }
+        async fn dial_udp(&self, dst: SocketAddr) -> Result<Box<dyn UdpFlow>, HopError> {
+            let socket = tokio::net::UdpSocket::bind(qcore_transport_api::unspecified_bind(&dst))
+                .await
+                .map_err(HopError::from)?;
+            Ok(Box::new(QuietFlow {
+                inner: socket,
+                dropped: self.dropped.clone(),
+            }))
+        }
+        fn capabilities(&self) -> Capabilities {
+            ProxyDialer.capabilities()
+        }
+    }
+
+    /// Each UDP destination gets a forwarder task parked in the flow's
+    /// `recv_from`. It only notices the association ended on its next
+    /// receive, so a destination that went silent kept its task, its flow
+    /// and its socket alive forever after the client disconnected. The
+    /// association must take its forwarders down with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ending_an_association_drops_its_silent_forwarders() {
+        // A silent destination: a bound socket nobody reads.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent = silent.local_addr().unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(QuietDialer {
+                dropped: dropped.clone(),
+            }),
+            Arc::new(RelayCounters::default()),
+        ));
+
+        let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let relay = socks_associate(&mut c).await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&udp_datagram(&silent, b"hello"), relay)
+            .await
+            .unwrap();
+        // The datagram dials the flow and spawns its forwarder.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the flow is alive while the association is"
+        );
+
+        drop(c);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "a silent destination's flow must not outlive its association"
+        );
+    }
+
     async fn socks_associate(c: &mut tokio::net::TcpStream) -> SocketAddr {
         socks_greet(c).await;
         c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -2496,7 +2771,11 @@ mod tests {
         let echo = udp_echo_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await;
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(ProxyDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(ProxyDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let relay = socks_associate(&mut c).await;
@@ -2526,7 +2805,11 @@ mod tests {
         let echo = udp_echo_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await;
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(ProxyDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(ProxyDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let relay = socks_associate(&mut c).await;
@@ -2564,7 +2847,11 @@ mod tests {
         let echo = udp_echo_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await;
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(ProxyDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(ProxyDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let relay = socks_associate(&mut c).await;
@@ -2610,7 +2897,11 @@ mod tests {
     async fn udp_associate_without_udp_egress_refuses_07() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
-        tokio::spawn(serve_socks_via_dialer(proxy, Arc::new(DirectDialer)));
+        tokio::spawn(serve_socks_via_dialer(
+            proxy,
+            Arc::new(DirectDialer),
+            Arc::new(RelayCounters::default()),
+        ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         socks_greet(&mut c).await;
@@ -2640,6 +2931,7 @@ mod tests {
             FamilyPolicy::default(),
             PeerPolicy::default(),
             Some(resolver),
+            Arc::new(RelayCounters::default()),
         ));
 
         let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
@@ -2702,6 +2994,7 @@ mod tests {
             idle,
             total,
             poll,
+            Arc::new(RelayCounters::default()),
         ));
         raw
     }
@@ -2850,6 +3143,7 @@ mod tests {
             FamilyPolicy::default(),
             peers,
             resolver,
+            Arc::new(RelayCounters::default()),
         ));
         addr
     }
@@ -2875,6 +3169,41 @@ mod tests {
             .expect("echo within deadline")
             .expect("read");
         assert_eq!(&back, b"via-http-connect", "tunnel bytes flow both ways");
+    }
+
+    /// A client may send its first tunnel bytes in the same TCP segment as
+    /// the CONNECT head (a TLS ClientHello pipelined behind the request is
+    /// the common case). The head reader consumes the whole segment, so
+    /// those bytes are already off the socket when the relay starts:
+    /// discarded here, the target never sees the start of its protocol.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_connect_forwards_bytes_pipelined_behind_the_head() {
+        let echo_addr = echo_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await;
+        let proxy_addr = spawn_http(Arc::new(DirectDialer), PeerPolicy::default(), None).await;
+
+        let mut c = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        c.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\nearly-data",
+                echo_addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let reply = http_read_reply(&mut c).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200"),
+            "CONNECT accepted: {reply}"
+        );
+        let mut back = [0u8; 10];
+        let echoed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), c.read_exact(&mut back)).await;
+        assert!(
+            echoed.is_ok(),
+            "bytes sent behind the request head must reach the target"
+        );
+        assert_eq!(&back, b"early-data");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3036,6 +3365,7 @@ mod tests {
             PeerPolicy::default(),
             resolver,
             router,
+            Arc::new(RelayCounters::default()),
         ));
         addr
     }
@@ -3058,6 +3388,7 @@ mod tests {
             PeerPolicy::default(),
             resolver,
             router,
+            Arc::new(RelayCounters::default()),
         ));
         addr
     }
@@ -3152,6 +3483,53 @@ mod tests {
             dialer.tcp.load(Ordering::SeqCst),
             0,
             "direct egress must not touch the tunnel dialer"
+        );
+    }
+
+    /// A relay bound to an unspecified address must be reported as the
+    /// interface the client reached. A LAN client (`--expose-lan`) was
+    /// told `127.0.0.1` and sent its datagrams to its own loopback, so the
+    /// relay never received anything.
+    #[test]
+    fn reported_bind_names_the_interface_the_client_reached() {
+        let relay: SocketAddr = "0.0.0.0:40000".parse().unwrap();
+        let lan: IpAddr = "192.168.1.5".parse().unwrap();
+        assert_eq!(
+            reported_bind(relay, lan),
+            "192.168.1.5:40000".parse::<SocketAddr>().unwrap(),
+            "a LAN client is told the LAN interface, not loopback"
+        );
+        // A loopback control connection still gets loopback (unchanged).
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            reported_bind(relay, lo),
+            "127.0.0.1:40000".parse::<SocketAddr>().unwrap()
+        );
+        // The reported family follows the relay, never a mismatched local.
+        let relay_v6: SocketAddr = "[::]:40000".parse().unwrap();
+        let got = reported_bind(relay_v6, lan);
+        assert!(got.is_ipv6(), "a v6 relay reports a v6 address: {got}");
+    }
+
+    /// A `direct` route dials from the host's own network stack, and that
+    /// dial was the only one on the proxy path with no bound: every tunnel
+    /// dial is raced against a timeout, while a target that silently drops
+    /// SYNs parked the connection task (and its connection permit) for as
+    /// long as the OS kept retrying. A direct dial must be bounded like
+    /// every other dial path.
+    #[tokio::test]
+    async fn direct_dial_is_bounded_by_its_budget() {
+        // TEST-NET-1 (RFC 5737): reserved, never routed, so the connect
+        // cannot complete and only the budget can end the dial.
+        let blackhole: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let budget = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let dialed = direct_connect(SocksTarget::Ip(blackhole), budget).await;
+        assert!(dialed.is_err(), "an unreachable direct target must fail");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the dial must end at its budget, not at the OS connect timeout (took {:?})",
+            started.elapsed()
         );
     }
 

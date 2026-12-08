@@ -130,6 +130,8 @@ pub fn to_json(r: &ConnectionReport) -> String {
     redacted.exit_hop_id = masked_value("hop_id", &redacted.exit_hop_id);
     for h in redacted.ordered_chain.iter_mut() {
         h.hop_id = masked_value("hop_id", &h.hop_id);
+        // `via` is the carrier hop's id: same authored value, same mask.
+        h.via = masked_value("hop_id", &h.via);
     }
     if let Some(f) = redacted.failure.as_mut() {
         f.cause = masked_value("cause", &f.cause);
@@ -179,7 +181,7 @@ pub fn to_text(r: &ConnectionReport) -> String {
             h.family,
             h.endpoint.as_deref().unwrap_or("-"),
             h.status,
-            h.via,
+            masked_value("hop_id", &h.via),
             h.nested,
             h.mtu
         ));
@@ -446,6 +448,38 @@ mod tests {
         assert!(
             text.contains("exit: wg-0") && text.contains("hop wg-0 `wireguard`"),
             "benign chain ids stay readable in text: {text}"
+        );
+
+        // `via` is the carrier hop's id: the same authored value, so a
+        // secret-shaped one must mask exactly like `hop_id` in both sinks.
+        let inner = HopReport {
+            via: UUID.into(),
+            ..hop("wg-1")
+        };
+        let r = ConnectionReport::new(vec![hop(UUID), inner], "wg-1");
+        let doc = to_json(&r);
+        assert!(
+            !doc.contains(UUID),
+            "secret-shaped carrier id leaked through `via` in --json: {doc}"
+        );
+        let back: ConnectionReport = serde_json::from_str(&doc).expect("round-trips");
+        assert_eq!(
+            back.ordered_chain[1].via, "<redacted>",
+            "`via` masks the carrier id: {doc}"
+        );
+        let text = to_text(&r);
+        assert!(
+            !text.contains(UUID),
+            "secret-shaped carrier id leaked through `via` in text: {text}"
+        );
+        assert!(
+            text.contains("via=<redacted>"),
+            "the text sink masks the `via` position: {text}"
+        );
+        let text = to_text(&benign);
+        assert!(
+            text.contains("via=root"),
+            "a benign carrier label stays readable: {text}"
         );
     }
 

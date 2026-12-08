@@ -191,6 +191,7 @@ pub fn run_resolved(engine: &Engine, inputs: &ResolvedInputs, json: bool, quiet:
     }
 }
 
+/// An engine with every option at its default (`EngineConfig::default`).
 pub fn default_engine(dirs: ProfileDirs) -> Engine {
     Engine::new(EngineConfig {
         dirs,

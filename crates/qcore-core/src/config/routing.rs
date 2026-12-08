@@ -214,12 +214,20 @@ fn parse_rule(idx: usize, v: &toml::Value) -> Result<RoutingRule, String> {
 }
 
 /// Normalize a suffix: lowercase (RFC 4343), one trailing dot dropped (FQDN
-/// spelling), no wildcard/scheme syntax — those would never match and the
-/// operator would only see traffic keep flowing.
+/// spelling), no wildcard/scheme/list syntax — those would never match and
+/// the operator would only see traffic keep flowing.
 fn parse_domain(idx: usize, raw: &str) -> Result<String, String> {
     let host = raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return Err(format!("rule {idx} match.domain is empty"));
+    }
+    // A comma-separated list or a stray space is the likeliest typo: the
+    // compound string is not a suffix any real host ends with, so a block
+    // rule built from it never fires.
+    if host.contains(',') || host.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "rule {idx} match.domain `{raw}` must be a single bare host suffix (no lists or spaces)"
+        ));
     }
     if host.contains('*') {
         return Err(format!(
@@ -350,6 +358,29 @@ mod tests {
         )
         .expect_err("empty match");
         assert!(err.contains("match is empty"), "{err}");
+
+        // A domain that can never match is a block rule that silently
+        // does nothing: a comma-separated list (other tools accept one) and
+        // stray whitespace are the likeliest typos, so they fail closed
+        // like the wildcard and scheme spellings above.
+        for bad in [
+            "example.com, example.org",
+            "example.com,example.org",
+            "exa mple.com",
+        ] {
+            let err = parse_routing_toml(&format!(
+                r#"
+                [[rules]]
+                match = {{ domain = "{bad}" }}
+                action = "block"
+                "#
+            ))
+            .expect_err("a domain that can never match");
+            assert!(
+                err.contains("rule 1 match.domain") && err.contains("bare host suffix"),
+                "names the rule and field: {err}"
+            );
+        }
     }
 
     #[test]

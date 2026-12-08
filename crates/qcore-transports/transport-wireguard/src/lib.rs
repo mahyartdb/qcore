@@ -732,6 +732,12 @@ async fn pump_loop(
     // re-delivers, so a streaming transfer stalled within ~64 KiB. With
     // the receive side dedicated, transmit bursts cannot stop the drain.
     let mut ingress = tokio::spawn(ingress_loop(inner.clone(), events.clone(), hop_id.clone()));
+    // The pump owns that task: a cancelled pump (hop stop, the bring-up
+    // abort guard) never reaches the end of this function, and aborting a
+    // task does not abort what it spawned. The guard covers every exit.
+    let _ingress_guard = PumpGuard {
+        abort: ingress.abort_handle(),
+    };
     // Reused 64K tick scratch, allocated once per pump task — never per
     // tick (#15 perf batch). Consumed synchronously before the next
     // iteration, so reuse is race-free on this single task.
@@ -822,7 +828,6 @@ async fn pump_loop(
             }
         }
     }
-    ingress.abort();
 }
 
 /// The hop's dedicated receive side: decapsulate and dispatch everything
@@ -1447,6 +1452,49 @@ mod tests {
         PumpGuard {
             abort: handle.abort_handle(),
         }
+    }
+
+    /// `pump_loop` spawns the receive task and aborts it only on its own
+    /// normal exit. A cancelled pump (hop stop, or the bring-up guard
+    /// dropping) never reaches that line, and aborting a task does not
+    /// abort what it spawned: the receive task stays alive holding its
+    /// `Weak<HopInner>`, draining and decrypting the uplink for a hop that
+    /// was stopped. It must end with the pump.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_pump_takes_its_receive_task_down() {
+        let (inner, _rx) = test_inner(EGRESS_QUEUE_CAP);
+        let (events, _drain) = tokio::sync::broadcast::channel::<HopEvent>(64);
+        let (_tx, rx) = tokio::sync::mpsc::channel::<EgressItem>(4);
+        let weak = Arc::downgrade(&inner);
+        let pump = tokio::spawn(pump_loop(
+            weak,
+            rx,
+            events.clone(),
+            "wg-ingress-0".to_string(),
+        ));
+        // Let the pump start and spawn its receive task.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Arc::strong_count(&inner) < 3 && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            Arc::strong_count(&inner) >= 3,
+            "the pump and its receive task each hold the hop"
+        );
+        pump.abort();
+        let _ = pump.await;
+        // The hop handle outlives the stop (the engine stops hops before
+        // dropping them). Both tasks upgrade their Weak before parking, so
+        // only a surviving receive task can hold a second strong ref.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Arc::strong_count(&inner) > 1 && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&inner),
+            1,
+            "the receive task must not outlive a cancelled pump"
+        );
     }
 
     /// Finding 1a regression: `encapsulate(&[])` returns `Done` while the
